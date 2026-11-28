@@ -8,6 +8,7 @@ import dev.surefold.junit.shouldContainExactly
 import dev.surefold.junit.shouldContainExactlyInAnyOrder
 import dev.surefold.junit.withClue
 import dev.surefold.scope
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import kotlin.time.Duration.Companion.minutes
@@ -141,7 +142,12 @@ object RouterSuite : Suite() {
                     listOf(
                         pool.ask(1.minutes) { Whose(it) },
                         pool.tell(Fetch("fills routee-1")),
-                        pool.ask(1.minutes) { Whose(it) },
+                        // The pool's own mailbox may still hold the Fetch, and an ask into a full one ends at once
+                        // (spec 0321): a tell waits for room, so this one does.
+                        CompletableFuture<String>().let { whose ->
+                            pool.tell(Whose(answering(whose)))
+                            whose.get().right()
+                        },
                     )
                 val passedOver = pool.ask(1.minutes) { Whose(it) }
                 open.countDown()
@@ -154,4 +160,13 @@ object RouterSuite : Suite() {
             served["/user/pool/routee-1"] shouldBe listOf("fills routee-1")
         }
     }
+
+    private fun answering(answered: CompletableFuture<String>): Reply<String> =
+        object : Reply<String> {
+            override val address = Address("test", "/reply", 0)
+
+            override fun invoke(answer: String) {
+                answered.complete(answer)
+            }
+        }
 }
