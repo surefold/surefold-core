@@ -469,6 +469,12 @@ private class Answer<A : Any>(override val address: Address) : Reply<A>, Unanswe
 /** Whether an actor on threads can watch this ref: one of its own, or one that is [Watchable]. */
 internal fun ActorRef<*>.canBeWatched() = this is Cell<*, *, *> || this is Watchable
 
+/** Runs [work] beside this actor's turns, on its scope's runners; inline for an actor with none, as a test's. */
+internal fun Ctx<*>.fork(work: () -> Unit) {
+    val cell = self as? Cell<*, *, *>
+    if (cell == null) work() else cell.fork(work)
+}
+
 private class Cell<M : Any, S, E>(
     private val behaviour: Behaviour<M, S, E>,
     override val address: Address,
@@ -863,6 +869,12 @@ private class Cell<M : Any, S, E>(
     /** Hands the activation to the scope's runners on virtual threads, and to the executor otherwise. */
     private fun schedule() {
         if (guardian.on === VirtualThreads) guardian.runners.submit(this, urgent) else guardian.on.execute(::activate)
+    }
+
+    /** Runs [work] beside this actor's turns where they run: the scope's runners, or its executor (spec 0319). */
+    fun fork(work: () -> Unit) {
+        if (guardian.on === VirtualThreads) guardian.runners.submit(Activation(work))
+        else guardian.on.execute { work() }
     }
 
     /** Registers an ask, so that stopping answers it. False when the actor has already stopped. */
