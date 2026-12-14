@@ -190,8 +190,8 @@ class Channel<A : Any> internal constructor(val capacity: Int) : Iterable<A> {
             }
 
             override fun next(): A {
-                hasNext()
-                val value = next ?: throw NoSuchElementException("the channel is closed and drained")
+                if (!hasNext()) throw NoSuchElementException("the channel is closed and drained")
+                val value = checkNotNull(next) { "hasNext() holds the next value" }
                 next = null
                 return value
             }

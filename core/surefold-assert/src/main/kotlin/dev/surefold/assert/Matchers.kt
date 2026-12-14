@@ -9,7 +9,7 @@ infix fun <A> A.shouldBe(expected: A): A = also { notEqual(expected)?.let(::thro
 inline fun <reified T : Throwable> shouldThrow(block: () -> Any?): T {
     val caught =
         try {
-            block()
+            val _ = block()
             null
         } catch (any: Throwable) {
             any

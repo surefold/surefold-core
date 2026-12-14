@@ -34,7 +34,7 @@ internal fun <E> Fail<E>.surface(failure: Failure<E>): Nothing =
 
 /** A joined branch's value, or its failure surfaced on the caller's thread. */
 internal fun <E, T> Fail<E>.valueOf(subtask: StructuredTaskScope.Subtask<Outcome<E, T>>): T =
-    when (val outcome = subtask.get()) {
+    when (val outcome: Outcome<E, T> = subtask.get()) {
         is Returned -> outcome.value
         is Failure -> surface(outcome)
     }

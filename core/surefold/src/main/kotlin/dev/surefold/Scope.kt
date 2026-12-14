@@ -395,7 +395,7 @@ internal class Fork<E, T>(
         // Only the first interrupt says whether the fork was cut short: by a later one it may have answered.
         val first = cancelled.compareAndSet(false, true)
         while (true) {
-            val now = state.get()
+            val now: ForkState<E, T> = state.get()
             when (now) {
                 is ForkState.Done,
                 is ForkState.Interrupting,
