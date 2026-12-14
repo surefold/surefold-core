@@ -6,12 +6,14 @@ dependencies {
     testImplementation(project(":surefold-assert"))
 }
 
+// Compiles against 27's class library, for bytecode 26. From Kotlin 2.5 the toolchain alone would target 27,
+// which detekt's compiler does not accept yet. The Java task has no sources and only has to agree with it for
+// Gradle's target check.
 kotlin {
     jvmToolchain(27)
+    compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_26) }
 }
 
-// Kotlin 2.4 emits bytecode for 26 at most and reads 27's class library regardless. The Java task
-// has no sources and only has to agree with it for Gradle's target check.
 tasks.withType<JavaCompile>().configureEach {
     options.release.set(26)
 }
