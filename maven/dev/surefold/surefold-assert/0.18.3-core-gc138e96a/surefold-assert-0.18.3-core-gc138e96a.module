@@ -1,0 +1,130 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.surefold",
+    "module": "surefold-assert",
+    "version": "0.18.3-core-gc138e96a",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.7.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.opentest4j",
+          "module": "opentest4j",
+          "version": {
+            "requires": "1.3.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-assert-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-assert-0.18.3-core-gc138e96a.jar",
+          "size": 42793,
+          "sha512": "2c1af1952de513f4759986a3d5026ec8b0adf6e86c0cd4f363b4234630f2470243afbb603df6d8b354be0a1f0e3ae1a972792f435f8fa346049ca411585ce7fb",
+          "sha256": "6d1dc337bf7a8246a0a5af148c6a34d41589d00ca805d3f6600adc35cdf9b28a",
+          "sha1": "747a93dfaa3c5758e79e0ff7ea30ff5d4430cdd7",
+          "md5": "4fc69066548df075fa7a3f9376561294"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.opentest4j",
+          "module": "opentest4j",
+          "version": {
+            "requires": "1.3.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-assert-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-assert-0.18.3-core-gc138e96a.jar",
+          "size": 42793,
+          "sha512": "2c1af1952de513f4759986a3d5026ec8b0adf6e86c0cd4f363b4234630f2470243afbb603df6d8b354be0a1f0e3ae1a972792f435f8fa346049ca411585ce7fb",
+          "sha256": "6d1dc337bf7a8246a0a5af148c6a34d41589d00ca805d3f6600adc35cdf9b28a",
+          "sha1": "747a93dfaa3c5758e79e0ff7ea30ff5d4430cdd7",
+          "md5": "4fc69066548df075fa7a3f9376561294"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-assert-0.18.3-core-gc138e96a-sources.jar",
+          "url": "surefold-assert-0.18.3-core-gc138e96a-sources.jar",
+          "size": 11261,
+          "sha512": "54efce556e3cd20bd6c1e6638456ef0d226623106e01e0e28d063871b74941c9c15fb79bf00e4b39299fe54ff98717350fa9f75e56ad882e2febb9076fe71713",
+          "sha256": "3c9f2f88a11962222fbaacf70f4762b2295ca9a9cd7db42937113137e6172eff",
+          "sha1": "edd3f9f523a8142fe4a0a8623f149f5c28fd1974",
+          "md5": "575f6f3e241f1b9b56a171d430cd9eff"
+        }
+      ]
+    }
+  ]
+}

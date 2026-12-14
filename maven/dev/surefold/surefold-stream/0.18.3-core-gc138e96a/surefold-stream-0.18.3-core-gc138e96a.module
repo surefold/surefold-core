@@ -1,0 +1,116 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.surefold",
+    "module": "surefold-stream",
+    "version": "0.18.3-core-gc138e96a",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.7.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-stream-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-stream-0.18.3-core-gc138e96a.jar",
+          "size": 242693,
+          "sha512": "ecd4c59648980d843cafb545525996a75e92691cf46982a86ccf62082f8d7f7ec88fb62094c19887c6a58c4e47229795627dda807233b6732227d57a176cbc2b",
+          "sha256": "db922804ce35d5b0930fd9ee7ad08b501120050cf8506b521289ae2a57defa7b",
+          "sha1": "405d5703beb6b91a15af7cf402366b72d1c5477e",
+          "md5": "7e6ad2166acac728b7ed762b8c427480"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-stream-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-stream-0.18.3-core-gc138e96a.jar",
+          "size": 242693,
+          "sha512": "ecd4c59648980d843cafb545525996a75e92691cf46982a86ccf62082f8d7f7ec88fb62094c19887c6a58c4e47229795627dda807233b6732227d57a176cbc2b",
+          "sha256": "db922804ce35d5b0930fd9ee7ad08b501120050cf8506b521289ae2a57defa7b",
+          "sha1": "405d5703beb6b91a15af7cf402366b72d1c5477e",
+          "md5": "7e6ad2166acac728b7ed762b8c427480"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-stream-0.18.3-core-gc138e96a-sources.jar",
+          "url": "surefold-stream-0.18.3-core-gc138e96a-sources.jar",
+          "size": 43749,
+          "sha512": "7a2149afe762a4e860fac632134d36bd67c6ca02d7deeb16debe8ee48a306a32fa030cac80de85f4740cbf944d362ab6a81ef1b91243c573f4a786f283e24bf2",
+          "sha256": "9233e032df6225f782efe1f55a65892203df0e192bea67859ee8ff300006e0c1",
+          "sha1": "5ecdd530e1ed15b137ca5afa2d345be55d5ef1ec",
+          "md5": "283a7276dc7adff3a19bc54fa2e42a75"
+        }
+      ]
+    }
+  ]
+}

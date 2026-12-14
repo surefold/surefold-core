@@ -1,0 +1,130 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.surefold",
+    "module": "surefold-app-actor",
+    "version": "0.18.3-core-gc138e96a",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.7.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-app",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-app-actor-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-app-actor-0.18.3-core-gc138e96a.jar",
+          "size": 21404,
+          "sha512": "75f42bb087248f6b0ee1345cef77dbe8ad914c46f796a75e88108957958079b7249a28c6a8115ebe3727a6c36ae55fbe8e3e8de16a9432cce940c5d51c9cc889",
+          "sha256": "d05ba927a2c8c1ea4a10f1f22442bba28cd781aa1253ef07977b5d0a28ce1731",
+          "sha1": "6deb45b7e013b6267aba7417e2966f86271cc844",
+          "md5": "81b1b254866adb6bdaf546a656f1efcd"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-app",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-app-actor-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-app-actor-0.18.3-core-gc138e96a.jar",
+          "size": 21404,
+          "sha512": "75f42bb087248f6b0ee1345cef77dbe8ad914c46f796a75e88108957958079b7249a28c6a8115ebe3727a6c36ae55fbe8e3e8de16a9432cce940c5d51c9cc889",
+          "sha256": "d05ba927a2c8c1ea4a10f1f22442bba28cd781aa1253ef07977b5d0a28ce1731",
+          "sha1": "6deb45b7e013b6267aba7417e2966f86271cc844",
+          "md5": "81b1b254866adb6bdaf546a656f1efcd"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-app-actor-0.18.3-core-gc138e96a-sources.jar",
+          "url": "surefold-app-actor-0.18.3-core-gc138e96a-sources.jar",
+          "size": 3373,
+          "sha512": "067c85b6e64f50e119dc9f60aff8d75aed55114094df8c40bc22fef16f2f25195ca896e391893377960a48dc2fefc157c4de0bf473b9eef0ab965de89af7298e",
+          "sha256": "c8f974fac371a73d7dfb8471de133706ee02dcbde52b96ccd812bb2b70692652",
+          "sha1": "b291bd9de538fa2cbfb175015bb5c5738b522172",
+          "md5": "55fc490b0f308a4d6a554a0962388987"
+        }
+      ]
+    }
+  ]
+}

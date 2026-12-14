@@ -1,0 +1,252 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.surefold",
+    "module": "surefold-actor",
+    "version": "0.18.3-core-gc138e96a",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.7.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-actor-0.18.3-core-gc138e96a.jar",
+          "size": 460336,
+          "sha512": "7cb4699eb2073c53d81cdc35d7b99d7625026773895728eb0dadf6a2c15dd5f944cdd61d232698f92b9aaa68b36e862b6e93565a77c562b8f097b9b4bfcb9555",
+          "sha256": "03c0a9bba97c7632acc72acc5bf22e319d1024ae6684207e9f52442916dd748c",
+          "sha1": "e56af404cd37c017b75c91f79240681e596d73ca",
+          "md5": "69d5bf3e10c8f1c9091a927f710628ac"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-actor-0.18.3-core-gc138e96a.jar",
+          "size": 460336,
+          "sha512": "7cb4699eb2073c53d81cdc35d7b99d7625026773895728eb0dadf6a2c15dd5f944cdd61d232698f92b9aaa68b36e862b6e93565a77c562b8f097b9b4bfcb9555",
+          "sha256": "03c0a9bba97c7632acc72acc5bf22e319d1024ae6684207e9f52442916dd748c",
+          "sha1": "e56af404cd37c017b75c91f79240681e596d73ca",
+          "md5": "69d5bf3e10c8f1c9091a927f710628ac"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-actor-0.18.3-core-gc138e96a-sources.jar",
+          "url": "surefold-actor-0.18.3-core-gc138e96a-sources.jar",
+          "size": 82508,
+          "sha512": "aab7d57971c190d2a93afc1f52b39bc37d97ed3048c0bb8e30daa1a565a4a09b1a7eed45fc05808403a6091eec219a660f00d65767cbd121f4f567df600ef657",
+          "sha256": "b8cea39d0a711c6e14b0c6616815014dea20a649227bca0a27cd81eb0d0a3a3a",
+          "sha1": "e6f131530f07492d6a28651f79586daa1cd3afab",
+          "md5": "d44122fb7680e7c159b295109c944d95"
+        }
+      ]
+    },
+    {
+      "name": "testFixturesApiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.junit.jupiter",
+          "module": "junit-jupiter-api",
+          "version": {
+            "requires": "6.1.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "url": "surefold-actor-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "size": 28435,
+          "sha512": "a2c2b4c8b225dd578e0546b137adf462ed18f4da7a427d82c6eacca45e14f65b42957c8eba839929e5e54b81776d95b16dc7da0cdab52aa7a91ed09325c70d1c",
+          "sha256": "d3f27497f8bc9807fbeaaa27e427a8b6fa28ae7ff2aa3bffdae3e2be654b3d01",
+          "sha1": "4e1348c034b2389a26b5afee7215b1327569f9b5",
+          "md5": "9241c630f59632c1381ac0b953e6abd2"
+        }
+      ],
+      "capabilities": [
+        {
+          "group": "dev.surefold",
+          "name": "surefold-actor-test-fixtures",
+          "version": "0.18.3-core-gc138e96a"
+        }
+      ]
+    },
+    {
+      "name": "testFixturesRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-assert",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.junit.jupiter",
+          "module": "junit-jupiter-api",
+          "version": {
+            "requires": "6.1.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "url": "surefold-actor-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "size": 28435,
+          "sha512": "a2c2b4c8b225dd578e0546b137adf462ed18f4da7a427d82c6eacca45e14f65b42957c8eba839929e5e54b81776d95b16dc7da0cdab52aa7a91ed09325c70d1c",
+          "sha256": "d3f27497f8bc9807fbeaaa27e427a8b6fa28ae7ff2aa3bffdae3e2be654b3d01",
+          "sha1": "4e1348c034b2389a26b5afee7215b1327569f9b5",
+          "md5": "9241c630f59632c1381ac0b953e6abd2"
+        }
+      ],
+      "capabilities": [
+        {
+          "group": "dev.surefold",
+          "name": "surefold-actor-test-fixtures",
+          "version": "0.18.3-core-gc138e96a"
+        }
+      ]
+    },
+    {
+      "name": "testFixturesSourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-actor-0.18.3-core-gc138e96a-test-fixtures-sources.jar",
+          "url": "surefold-actor-0.18.3-core-gc138e96a-test-fixtures-sources.jar",
+          "size": 6467,
+          "sha512": "eb09b27d406c4292dc83e9c8d2ccf14e7264ab4c4fa558f0c18f305700925243239fc7e45531b76fb7059d17e84356fe5c1610d3d402d1fb71a916dafb7e4ccc",
+          "sha256": "99df54601e3c6f313c4e2dc1f02a0367f33d518e4feaaf8e23bd94fcec878349",
+          "sha1": "a126a4ce8f1b4abab78f6bae8df5fb0667bd674b",
+          "md5": "57b914cb5feb3fb5e4726fa5d2d41f9b"
+        }
+      ],
+      "capabilities": [
+        {
+          "group": "dev.surefold",
+          "name": "surefold-actor-test-fixtures",
+          "version": "0.18.3-core-gc138e96a"
+        }
+      ]
+    }
+  ]
+}

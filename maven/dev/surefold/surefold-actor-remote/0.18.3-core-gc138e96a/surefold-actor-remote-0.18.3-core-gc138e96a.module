@@ -1,0 +1,231 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.surefold",
+    "module": "surefold-actor-remote",
+    "version": "0.18.3-core-gc138e96a",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.7.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-remote-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-actor-remote-0.18.3-core-gc138e96a.jar",
+          "size": 105626,
+          "sha512": "9f7c73e3d638170c8e756cf95fc3042c56abfc4ed80c13dc365f38288626d35d2cad7235a9aeec1daf0304ef8043682353fc7ff231602f885d793c6b067d03c3",
+          "sha256": "e5bd4647adfc3b37adb8ee28f648a78d332827a3917e28c371aae0ba192fae13",
+          "sha1": "85c52e7f509fd52b1d5cfd5a543b4420d9bc5e0f",
+          "md5": "2865e260828f9403eebc401e9a967fcf"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-remote-0.18.3-core-gc138e96a.jar",
+          "url": "surefold-actor-remote-0.18.3-core-gc138e96a.jar",
+          "size": 105626,
+          "sha512": "9f7c73e3d638170c8e756cf95fc3042c56abfc4ed80c13dc365f38288626d35d2cad7235a9aeec1daf0304ef8043682353fc7ff231602f885d793c6b067d03c3",
+          "sha256": "e5bd4647adfc3b37adb8ee28f648a78d332827a3917e28c371aae0ba192fae13",
+          "sha1": "85c52e7f509fd52b1d5cfd5a543b4420d9bc5e0f",
+          "md5": "2865e260828f9403eebc401e9a967fcf"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-actor-remote-0.18.3-core-gc138e96a-sources.jar",
+          "url": "surefold-actor-remote-0.18.3-core-gc138e96a-sources.jar",
+          "size": 18318,
+          "sha512": "752bc4a3dfea6af4726a44ef32d640aa6f517a3286570947c052592db98b762e887f6f21b2a9e8532fe5e7d15c4e0e6438fb5a7051660b716f1dbb8b074fa5fe",
+          "sha256": "b8d8dadfa1e082c6efb96ee67bc9ee9cc9fbb1dcd8afef6510c4d0b2f92aaf8e",
+          "sha1": "c700d8b3952a0bc8de5eac338f346a4073175643",
+          "md5": "c920eb2e9c24d84584de8698781c489e"
+        }
+      ]
+    },
+    {
+      "name": "testFixturesApiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor-remote",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-remote-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "url": "surefold-actor-remote-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "size": 15001,
+          "sha512": "3f8ce21b3205bfef03a5333e6b19726d47efe29a635065790ccc49a8c7ca9d4c19382806ed90204dbfc25bfc4ee72502c8b662149f2a4c576f59738c92244bcb",
+          "sha256": "37fa0f6cb965514683ca0dfe209220cdda48708948e10d1653b3fb7aae217bb6",
+          "sha1": "e97e7b1f0239fd3ee3efda1ea16c264fae0ca6c7",
+          "md5": "a8df38a5ef4036d8668fec9e0dd9c4a5"
+        }
+      ],
+      "capabilities": [
+        {
+          "group": "dev.surefold",
+          "name": "surefold-actor-remote-test-fixtures",
+          "version": "0.18.3-core-gc138e96a"
+        }
+      ]
+    },
+    {
+      "name": "testFixturesRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 25,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "dev.surefold",
+          "module": "surefold-actor-remote",
+          "version": {
+            "requires": "0.18.3-core-gc138e96a"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "surefold-actor-remote-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "url": "surefold-actor-remote-0.18.3-core-gc138e96a-test-fixtures.jar",
+          "size": 15001,
+          "sha512": "3f8ce21b3205bfef03a5333e6b19726d47efe29a635065790ccc49a8c7ca9d4c19382806ed90204dbfc25bfc4ee72502c8b662149f2a4c576f59738c92244bcb",
+          "sha256": "37fa0f6cb965514683ca0dfe209220cdda48708948e10d1653b3fb7aae217bb6",
+          "sha1": "e97e7b1f0239fd3ee3efda1ea16c264fae0ca6c7",
+          "md5": "a8df38a5ef4036d8668fec9e0dd9c4a5"
+        }
+      ],
+      "capabilities": [
+        {
+          "group": "dev.surefold",
+          "name": "surefold-actor-remote-test-fixtures",
+          "version": "0.18.3-core-gc138e96a"
+        }
+      ]
+    },
+    {
+      "name": "testFixturesSourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "surefold-actor-remote-0.18.3-core-gc138e96a-test-fixtures-sources.jar",
+          "url": "surefold-actor-remote-0.18.3-core-gc138e96a-test-fixtures-sources.jar",
+          "size": 12676,
+          "sha512": "b9e0abe6505aa02d5eedfba335d761f6236ee586226a9c475a8dcaa37529dd0924e18a0dc65061403fcf60c6367220b2613814f53db0548fd6bf30a08f77c7ed",
+          "sha256": "aea158166675a9401636fe74a74baf2b0ebababc27300700d3136e1b9934259e",
+          "sha1": "78cea7053dcd3a4bfbea5c3d03c45070d198ad80",
+          "md5": "702c5ad5d21eb992de4b901b467c6a31"
+        }
+      ],
+      "capabilities": [
+        {
+          "group": "dev.surefold",
+          "name": "surefold-actor-remote-test-fixtures",
+          "version": "0.18.3-core-gc138e96a"
+        }
+      ]
+    }
+  ]
+}
