@@ -55,15 +55,31 @@ internal class Expectations(
     }
 }
 
+private const val PLAIN = "expected: true\nbut was:  false"
+
 /** Holds if [condition] is true; otherwise fails, naming this line of the test and quoting its source. */
 fun expect(condition: Boolean) {
-    if (condition) held() else failedHere("expected: true\nbut was:  false")
+    if (condition) held() else failedHere(PLAIN)
 }
 
-/** Holds if [condition] is true; otherwise fails with [message], naming this line. The power-assert plugin's target. */
+/**
+ * Holds if [condition] is true; otherwise fails with [message], naming this line. The power-assert plugin's target.
+ *
+ * From Kotlin 2.5 the plugin also rewrites a reference, `::expect`, into a call whose diagram is the reference over the
+ * argument's value, which says nothing [expect] without one would not. That fails as [expect] does, quoting the line.
+ */
 fun expect(condition: Boolean, message: () -> String) {
-    if (condition) held() else failedHere(message().trim(), quoting = false)
+    if (condition) {
+        held()
+    } else {
+        val diagram = message().trim()
+        if (isReference(diagram)) failedHere(PLAIN) else failedHere(diagram, quoting = false)
+    }
 }
+
+private val reference = Regex("""[\w.]*::\w+""")
+
+private fun isReference(diagram: String): Boolean = reference.matches(diagram.lineSequence().first().trim())
 
 /**
  * One check of [block], for a library that checks by throwing: holds if [block] returns, and fails if it throws an
