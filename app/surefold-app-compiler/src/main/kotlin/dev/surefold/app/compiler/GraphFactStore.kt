@@ -1,0 +1,188 @@
+package dev.surefold.app.compiler
+
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+
+/** Result of loading committed graph facts for incremental validation (spec 0325). */
+internal sealed interface LoadResult {
+    data class Ready(val snapshot: GraphSnapshot) : LoadResult
+
+    data class Fallback(val reason: String) : LoadResult
+}
+
+/** Source changes detected between a committed [GraphSnapshot] and current source content hashes. */
+internal data class SourceDiff(
+    val edited: Set<String>,
+    val added: Set<String>,
+    val deleted: Set<String>,
+) {
+    val allChanged: Set<String>
+        get() = edited + added + deleted
+}
+
+/** Immutable snapshot of per-file graph facts keyed by [inputFingerprint] and per-file [sourceHashes] (spec 0325). */
+internal data class GraphSnapshot(
+    val inputFingerprint: String,
+    val sourceHashes: Map<String, String>,
+    val files: Map<String, FileGraphFacts>,
+) {
+    /** Compare committed hashes against [currentHashes] to detect edits, additions, deletions, and renames. */
+    fun diffSources(currentHashes: Map<String, String>): SourceDiff {
+        val edited = currentHashes.keys.filter { it in sourceHashes && sourceHashes[it] != currentHashes[it] }.toSet()
+        val added = currentHashes.keys - sourceHashes.keys
+        val deleted = sourceHashes.keys - currentHashes.keys
+        return SourceDiff(edited = edited, added = added, deleted = deleted)
+    }
+
+    /** Overlay [stagedFiles] onto committed facts and drop [deletedFiles]. */
+    fun merge(stagedFiles: Map<String, FileGraphFacts>, deletedFiles: Set<String>): Map<String, FileGraphFacts> =
+        (files - deletedFiles) + stagedFiles
+
+    /**
+     * Reverse-edge closure from [changedFiles] and [changedTypes] (changed constructors/signatures) to every
+     * transitively affected [AppRoot].
+     */
+    fun affectedRoots(changedFiles: Set<String>, changedTypes: Set<String> = emptySet()): List<AppRoot> {
+        val index = buildReverseIndex()
+        val affectedDecls = seedAffectedDecls(changedFiles, changedTypes, index.declsByType)
+        expandReverse(affectedDecls, index.reverseDecls)
+
+        val roots = linkedSetOf<AppRoot>()
+        changedFiles.forEach { file -> files[file]?.roots?.let(roots::addAll) }
+        changedTypes.forEach { type -> index.rootsByType[type]?.let(roots::addAll) }
+        affectedDecls.forEach { key -> index.rootsByDecl[key]?.let(roots::addAll) }
+        return roots.sortedBy { it.name }
+    }
+
+    private fun buildReverseIndex(): ReverseIndex {
+        val reverseDecls = mutableMapOf<DeclKey, MutableSet<DeclKey>>()
+        val rootsByDecl = mutableMapOf<DeclKey, MutableList<AppRoot>>()
+        val declsByType = mutableMapOf<String, MutableSet<DeclKey>>()
+        val rootsByType = mutableMapOf<String, MutableList<AppRoot>>()
+
+        for (facts in files.values) {
+            for ((key, decl) in facts.declarations) {
+                refsOf(decl.expr).forEach { reverseDecls.getOrPut(it) { mutableSetOf() } += key }
+                typesOf(decl.expr).forEach { declsByType.getOrPut(it) { mutableSetOf() } += key }
+            }
+            for (root in facts.roots) {
+                refsOf(root.expr).forEach { rootsByDecl.getOrPut(it) { mutableListOf() } += root }
+                typesOf(root.expr).forEach { rootsByType.getOrPut(it) { mutableListOf() } += root }
+                root.rootKey?.let { rootsByType.getOrPut(it) { mutableListOf() } += root }
+            }
+        }
+        return ReverseIndex(reverseDecls, rootsByDecl, declsByType, rootsByType)
+    }
+
+    private class ReverseIndex(
+        val reverseDecls: Map<DeclKey, Set<DeclKey>>,
+        val rootsByDecl: Map<DeclKey, List<AppRoot>>,
+        val declsByType: Map<String, Set<DeclKey>>,
+        val rootsByType: Map<String, List<AppRoot>>,
+    )
+
+    private fun seedAffectedDecls(
+        changedFiles: Set<String>,
+        changedTypes: Set<String>,
+        declsByType: Map<String, Set<DeclKey>>,
+    ): MutableSet<DeclKey> {
+        val seeded = mutableSetOf<DeclKey>()
+        changedFiles.forEach { file -> files[file]?.declarations?.keys?.let(seeded::addAll) }
+        changedTypes.forEach { type -> declsByType[type]?.let(seeded::addAll) }
+        return seeded
+    }
+}
+
+/**
+ * Staging and committed fact store backed by `staging.bin` and `committed.bin` (spec 0325).
+ *
+ * Only a passing `compileKotlin` calls [commit]; failed builds call [abortStaging] so committed state never becomes
+ * stale or corrupt.
+ */
+internal class GraphFactStore(private val directory: Path) {
+    private val stagingFile: Path = directory.resolve("staging.bin")
+    private val committedFile: Path = directory.resolve("committed.bin")
+
+    fun loadCommitted(expectedFingerprint: String, restoredFromCache: Boolean = false): LoadResult {
+        if (restoredFromCache) return LoadResult.Fallback("cache restore requires fresh graph analysis")
+        if (!Files.exists(committedFile)) return LoadResult.Fallback("missing committed state")
+        val bytes =
+            try {
+                Files.readAllBytes(committedFile)
+            } catch (_: Exception) {
+                return LoadResult.Fallback("corrupt committed state: unable to read file")
+            }
+        return when (val decoded = decodeSnapshot(bytes)) {
+            is LoadResult.Fallback -> decoded
+
+            is LoadResult.Ready ->
+                if (decoded.snapshot.inputFingerprint != expectedFingerprint) {
+                    LoadResult.Fallback("input fingerprint changed")
+                } else {
+                    decoded
+                }
+        }
+    }
+
+    fun stage(snapshot: GraphSnapshot) {
+        Files.createDirectories(directory)
+        val tmp = directory.resolve("staging.bin.tmp")
+        Files.write(tmp, encodeSnapshot(snapshot))
+        moveReplacing(tmp, stagingFile)
+    }
+
+    fun commit(): Boolean {
+        if (!Files.exists(stagingFile)) return false
+        moveReplacing(stagingFile, committedFile)
+        return true
+    }
+
+    fun abortStaging() {
+        Files.deleteIfExists(stagingFile)
+        Files.deleteIfExists(directory.resolve("staging.bin.tmp"))
+    }
+}
+
+private fun moveReplacing(source: Path, target: Path) {
+    try {
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+private fun expandReverse(affected: MutableSet<DeclKey>, reverseEdges: Map<DeclKey, Set<DeclKey>>) {
+    val frontier = ArrayDeque(affected)
+    while (frontier.isNotEmpty()) {
+        val current = frontier.removeFirst()
+        for (dependent in reverseEdges[current].orEmpty()) {
+            if (affected.add(dependent)) frontier.addLast(dependent)
+        }
+    }
+}
+
+private fun refsOf(expr: ModuleExpr): Set<DeclKey> =
+    when (expr) {
+        is ModuleExpr.Ref -> setOf(expr.key)
+        is ModuleExpr.Plus -> refsOf(expr.left) + refsOf(expr.right)
+        is ModuleExpr.Overriding -> refsOf(expr.left) + refsOf(expr.right)
+        is ModuleExpr.OverridingConfig -> refsOf(expr.left)
+        is ModuleExpr.Choice -> expr.branches.flatMapTo(mutableSetOf(), ::refsOf)
+        is ModuleExpr.BoundTo -> refsOf(expr.left)
+        is ModuleExpr.Nodes,
+        is ModuleExpr.Unread -> emptySet()
+    }
+
+private fun typesOf(expr: ModuleExpr): Set<String> =
+    when (expr) {
+        is ModuleExpr.Nodes -> expr.fragment.provides.keys + expr.fragment.needs.map { it.key }
+        is ModuleExpr.Plus -> typesOf(expr.left) + typesOf(expr.right)
+        is ModuleExpr.Overriding -> typesOf(expr.left) + typesOf(expr.right)
+        is ModuleExpr.OverridingConfig -> typesOf(expr.left)
+        is ModuleExpr.Choice -> expr.branches.flatMapTo(mutableSetOf(), ::typesOf)
+        is ModuleExpr.BoundTo -> typesOf(expr.left) + expr.key
+        is ModuleExpr.Ref,
+        is ModuleExpr.Unread -> emptySet()
+    }
