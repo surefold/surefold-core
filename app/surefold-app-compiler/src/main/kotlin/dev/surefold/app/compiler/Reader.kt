@@ -519,15 +519,27 @@ private fun suppressedNames(
         .forEach { extractStringLiterals(it, this) }
 }
 
-private fun extractStringLiterals(expression: FirExpression, out: MutableSet<String>) {
+@OptIn(org.jetbrains.kotlin.fir.symbols.SymbolInternals::class)
+private fun extractStringLiterals(
+    expression: FirExpression,
+    out: MutableSet<String>,
+    seen: MutableSet<FirPropertySymbol> = mutableSetOf(),
+) {
     when (expression) {
         is org.jetbrains.kotlin.fir.expressions.FirLiteralExpression -> (expression.value as? String)?.let(out::add)
 
+        is FirPropertyAccessExpression -> {
+            val symbol = expression.symbol()
+            if (symbol != null && symbol.rawStatus.isConst && seen.add(symbol)) {
+                symbol.fir.initializer?.let { extractStringLiterals(it, out, seen) }
+            }
+        }
+
         is org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression ->
-            expression.arguments.forEach { extractStringLiterals(it, out) }
+            expression.arguments.forEach { extractStringLiterals(it, out, seen) }
 
         is org.jetbrains.kotlin.fir.expressions.FirCollectionLiteral ->
-            expression.argumentList.arguments.forEach { extractStringLiterals(it, out) }
+            expression.argumentList.arguments.forEach { extractStringLiterals(it, out, seen) }
 
         else -> Unit
     }

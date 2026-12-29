@@ -248,7 +248,7 @@ object GraphGateMain {
         val diagnostics = mutableListOf<String>()
         var shouldFail = false
         for (root in affected.filter { needsGateValidation(it, recompiledFiles, deferredRoots, declarations) }) {
-            val findings = findingsForRoot(root, declarations, suppressWarnings)
+            val findings = findingsForRoot(root, declarations, suppressWarnings, allWarningsAsErrors)
             for (finding in findings) {
                 val promotedToError = finding.severity == FindingSeverity.ERROR || allWarningsAsErrors
                 val prefix = if (promotedToError) "e:" else "w:"
@@ -292,8 +292,11 @@ object GraphGateMain {
         root: AppRoot,
         declarations: Map<DeclKey, ModuleDecl>,
         suppressWarnings: Boolean,
+        allWarningsAsErrors: Boolean,
     ): List<GraphFinding> {
         val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)
+        // Kotlin 2.5 CLICompiler disables -nowarn / suppressWarnings filtering when -Werror is active.
+        val effectiveSuppress = suppressWarnings && !allWarningsAsErrors
         val findings =
             validateGraph(
                     root = root.rootKey,
@@ -304,7 +307,7 @@ object GraphGateMain {
                 // Only warnings may be suppressed by @Suppress or suppressWarnings; compiler errors are never hidden.
                 .filterNot {
                     it.severity == FindingSeverity.WARNING &&
-                        (suppressWarnings || it.kind.diagnosticName() in root.suppressed)
+                        (effectiveSuppress || it.kind.diagnosticName() in root.suppressed)
                 }
         return filterSuppressedWarnings(findings)
     }

@@ -120,8 +120,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                     if (Files.exists(attemptPath)) Files.readString(attemptPath).trim() else ""
                 }
                 Files.deleteIfExists(attemptPath)
-                val werror = if (taskWarningsAsErrors(task) == true) true else werrorProvider.get()
-                val suppress = if (taskSuppressWarnings(task) == true) true else suppressProvider.get()
+                val werror = taskWarningsAsErrors(task) ?: werrorProvider.get()
+                val suppress = taskSuppressWarnings(task) ?: suppressProvider.get()
                 val diagnostics =
                     invokeGate(
                         urls = urls,
@@ -218,9 +218,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
     ): Boolean {
         val task = project.tasks.findByName(kotlinCompilation.compileKotlinTaskName)
         val kotlinExt = project.extensions.findByName("kotlin")
-        val taskHasRaw = task != null && hasRawArg(task, rawArg)
-        val extHasRaw = kotlinExt != null && hasRawArg(kotlinExt, rawArg)
-        if (taskHasRaw || extHasRaw) return true
+        val hasRaw = if (task != null) hasRawArg(task, rawArg) else kotlinExt != null && hasRawArg(kotlinExt, rawArg)
+        if (hasRaw) return true
         val taskTyped = task?.let { typedFlag(it, getterName) }
         return taskTyped ?: kotlinExt?.let { typedFlag(it, getterName) } ?: false
     }

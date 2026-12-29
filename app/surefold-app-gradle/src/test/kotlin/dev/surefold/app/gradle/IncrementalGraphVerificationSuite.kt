@@ -47,7 +47,6 @@ object IncrementalGraphVerificationSuite : Suite(concurrent = false) {
             "exact original App.kt:6:35 pair passes run-only edit with identical class bytes " +
                 "and fails provider-only edit matching clean",
         ) {
-            val evidenceDir = java.nio.file.Files.createTempDirectory("surefold-0325-evidence")
             withTempDirectory { appIc ->
                 withTempDirectory { appFresh ->
                     werrorProject(appIc)
@@ -61,25 +60,25 @@ object IncrementalGraphVerificationSuite : Suite(concurrent = false) {
 
                     val appIcRes = runner(appIc, "compileKotlin", "--debug").build()
                     val appFreshRes = runner(appFresh, "compileKotlin", "--debug").build()
-                    evidenceDir.resolve("app-ic.log").toFile().writeText(appIcRes.output)
-                    evidenceDir.resolve("app-fresh.log").toFile().writeText(appFreshRes.output)
 
                     val icSources = compiledSourcesFromLog(appIcRes.output, appIc)
                     val freshSources = compiledSourcesFromLog(appFreshRes.output, appFresh)
-                    withClue("evidenceDir=$evidenceDir icSources=$icSources freshSources=$freshSources") {
+                    val icClasses = classOutputBytes(appIc)
+                    val freshClasses = classOutputBytes(appFresh)
+                    withClue(
+                        "icSources=$icSources freshSources=$freshSources " +
+                            "icClassKeys=${icClasses.keys} freshClassKeys=${freshClasses.keys}",
+                    ) {
                         appIcRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
                         appFreshRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
                         exactSurefoldLines(appIcRes.output, appIc) shouldBe emptyList()
                         exactSurefoldLines(appFreshRes.output, appFresh) shouldBe emptyList()
                         icSources shouldBe listOf("src/main/kotlin/App.kt")
                         freshSources shouldBe listOf("src/main/kotlin/App.kt", "src/main/kotlin/Provider.kt")
-                        appIc
-                            .resolve("build/classes/kotlin/main/probe/Main.class")
-                            .toFile()
-                            .readBytes()
-                            .contentEquals(
-                                appFresh.resolve("build/classes/kotlin/main/probe/Main.class").toFile().readBytes(),
-                            ) shouldBe true
+                        icClasses.keys shouldBe freshClasses.keys
+                        icClasses.keys.forEach { rel ->
+                            icClasses.getValue(rel).contentEquals(freshClasses.getValue(rel)) shouldBe true
+                        }
                     }
                 }
             }
@@ -99,16 +98,13 @@ object IncrementalGraphVerificationSuite : Suite(concurrent = false) {
 
                     val provIcRes = run(provIc, "compileKotlin", "--debug")
                     val provFreshRes = run(provFresh, "compileKotlin", "--debug")
-                    evidenceDir.resolve("provider-ic.log").toFile().writeText(provIcRes.output)
-                    evidenceDir.resolve("provider-fresh.log").toFile().writeText(provFreshRes.output)
 
                     val icSources = compiledSourcesFromLog(provIcRes.output, provIc)
                     val freshSources = compiledSourcesFromLog(provFreshRes.output, provFresh)
                     val icDiags = exactSurefoldLines(provIcRes.output, provIc)
                     val freshDiags = exactSurefoldLines(provFreshRes.output, provFresh)
                     withClue(
-                        "evidenceDir=$evidenceDir icSources=$icSources freshSources=$freshSources " +
-                            "icDiags=$icDiags freshDiags=$freshDiags",
+                        "icSources=$icSources freshSources=$freshSources " + "icDiags=$icDiags freshDiags=$freshDiags",
                     ) {
                         provIcRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                         provFreshRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
@@ -297,6 +293,16 @@ private fun werrorProject(
     source(dir, "main", providerSource, "Provider.kt")
     source(dir, "main", appSource, "App.kt")
     extraSources.forEach { (name, text) -> source(dir, "main", text, name) }
+}
+
+private fun classOutputBytes(projectDir: Path): Map<String, ByteArray> {
+    val classesDir = projectDir.resolve("build/classes/kotlin/main").toFile()
+    if (!classesDir.isDirectory) return emptyMap()
+    return classesDir
+        .walkTopDown()
+        .filter { it.isFile && it.extension == "class" }
+        .associate { it.relativeTo(classesDir).path.replace('\\', '/') to it.readBytes() }
+        .toSortedMap()
 }
 
 private fun exactSurefoldLines(output: String, projectDir: Path): List<String> {

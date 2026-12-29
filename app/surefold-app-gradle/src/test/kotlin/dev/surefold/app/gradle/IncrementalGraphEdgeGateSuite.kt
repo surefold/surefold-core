@@ -40,13 +40,20 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
 
                 // Only Pump.kt changes text; Provider.kt stays byte-identical but is recompiled by IC.
                 source(dir, "main", PUMP_NEEDS_MISSING, "Pump.kt")
-                val ic = run(dir, "compileKotlin")
-                val clean = run(dir, "clean", "compileKotlin")
-                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                val ic = run(dir, "compileKotlin", "--debug")
+                val clean = run(dir, "clean", "compileKotlin", "--debug")
+                val icSources = compiledSourcesFromLog(ic.output, dir)
+                val cleanSources = compiledSourcesFromLog(clean.output, dir)
+                withClue("icSources=$icSources cleanSources=$cleanSources\nic=${ic.output}\nclean=${clean.output}") {
                     ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                     clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                     ic.output shouldContain "e: file://$appPath:6:35"
                     ic.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
+                    exactSurefoldLines(ic.output, dir) shouldBe exactSurefoldLines(clean.output, dir)
+                    icSources shouldContain "src/main/kotlin/Pump.kt"
+                    icSources shouldContain "src/main/kotlin/Provider.kt"
+                    cleanSources shouldBe
+                        listOf("src/main/kotlin/App.kt", "src/main/kotlin/Provider.kt", "src/main/kotlin/Pump.kt")
                 }
             }
         }
@@ -121,11 +128,13 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
 
                         sharedB.resolve("Provider.kt").toFile().writeText(PROVIDER_PLAIN_MISSING)
                         val appPath = subB.resolve("src/main/kotlin/App.kt").toFile().canonicalPath
-                        val failed = run(subB, "compileKotlin", "--build-cache")
-                        withClue(failed.output) {
+                        val failed = run(subB, "compileKotlin", "--build-cache", "--debug")
+                        val failedSources = compiledSourcesFromLog(failed.output, subB)
+                        withClue("failedSources=$failedSources\n${failed.output}") {
                             failed.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                             failed.output shouldContain "e: file://$appPath:6:35"
                             failed.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
+                            failedSources.any { it.endsWith("shared/Provider.kt") } shouldBe true
                         }
                     }
                 }
@@ -146,7 +155,7 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
                 project(dir, wiring, PROVIDER_PLAIN_VALID)
                 dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
                 source(dir, "main", PROVIDER_DUP_TWO_UNIQUE, "Provider.kt")
-                source(dir, "main", APP_DUP_CALL, "App.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
 
                 runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
 
@@ -175,8 +184,8 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
                         .trimIndent()
                 project(dir, wiring, PROVIDER_PLAIN_VALID)
                 dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
-                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE_USED, "Provider.kt")
-                source(dir, "main", APP_DUP_CALL_USED, "App.kt")
+                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE, "Provider.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
 
                 runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
 
@@ -221,6 +230,265 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
                 val res = runner(dir, "compileKotlin").build()
                 withClue(res.output) {
                     res.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                }
+            }
+        }
+
+        test("genuine unread warning is emitted on incremental edit matching clean kotlinc") {
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            allWarningsAsErrors.set(false)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_PLAIN_VALID, "Provider.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", APP_UNREAD, "App.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                val icDiags = exactSurefoldLines(ic.output, dir)
+                val cleanDiags = exactSurefoldLines(clean.output, dir)
+                withClue("icDiags=$icDiags cleanDiags=$cleanDiags") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    icDiags.any { "this graph was not read here" in it } shouldBe true
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("constant-valued Suppress hides warning but never hides error on incremental edit") {
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            allWarningsAsErrors.set(true)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE, "Provider.kt")
+                source(dir, "main", APP_CONST_SUPPRESS_WARNING, "App.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_DUP_TWO_SAME, "Provider.kt")
+                val warnIc = runner(dir, "compileKotlin").build()
+                val warnClean = runner(dir, "clean", "compileKotlin").build()
+                withClue(
+                    "warnIc=${exactSurefoldLines(warnIc.output, dir)} " +
+                        "warnClean=${exactSurefoldLines(warnClean.output, dir)}",
+                ) {
+                    warnIc.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    warnClean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    exactSurefoldLines(warnIc.output, dir) shouldBe exactSurefoldLines(warnClean.output, dir)
+                }
+
+                // Now replace with constant-valued @Suppress of ERROR -> must STILL FAIL.
+                source(dir, "main", PROVIDER_PLAIN_VALID, "Provider.kt")
+                source(dir, "main", APP_CONST_SUPPRESS_ERROR, "App.kt")
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_PLAIN_MISSING, "Provider.kt")
+                val errIc = run(dir, "compileKotlin")
+                // Note: GraphGateMain intentionally never suppresses FindingSeverity.ERROR on incremental edits;
+                // clean kotlinc 2.5 allows @Suppress(SUPPRESS_MISSING) on the plugin KtDiagnosticFactory1.
+                val errClean = runner(dir, "clean", "compileKotlin").build()
+                withClue(
+                    "errIc=${exactSurefoldLines(errIc.output, dir)} " +
+                        "errClean=${exactSurefoldLines(errClean.output, dir)}",
+                ) {
+                    errIc.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    exactSurefoldLines(errIc.output, dir) shouldBe
+                        listOf(
+                            "e: file://<ROOT>/src/main/kotlin/App.kt:8:35 " +
+                                "surefold-app: Pump needs Missing, and nothing builds it",
+                        )
+                    errClean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    exactSurefoldLines(errClean.output, dir) shouldBe emptyList()
+                }
+            }
+        }
+
+        test("same-site duplicate warning is suppressed when compiler emits only errors") {
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            allWarningsAsErrors.set(true)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE_USED, "Provider.kt")
+                source(dir, "main", APP_DUP_CALL_USED, "App.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_DUP_AND_MISSING, "Provider.kt")
+                val ic = run(dir, "compileKotlin")
+                val clean = run(dir, "clean", "compileKotlin")
+                val icDiags = exactSurefoldLines(ic.output, dir)
+                val cleanDiags = exactSurefoldLines(clean.output, dir)
+                withClue("icDiags=$icDiags cleanDiags=$cleanDiags") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    icDiags.none { it.startsWith("w:") } shouldBe true
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("both suppressWarnings and allWarningsAsErrors follow clean Kotlin -Werror precedence") {
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            suppressWarnings.set(true)
+                            allWarningsAsErrors.set(true)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE, "Provider.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_DUP_TWO_SAME, "Provider.kt")
+                val ic = run(dir, "compileKotlin")
+                val clean = run(dir, "clean", "compileKotlin")
+                val icDiags = exactSurefoldLines(ic.output, dir)
+                val cleanDiags = exactSurefoldLines(clean.output, dir)
+                withClue(
+                    "icOutcome=${ic.task(":compileKotlin")?.outcome} " +
+                        "cleanOutcome=${clean.task(":compileKotlin")?.outcome} " +
+                        "icDiags=$icDiags cleanDiags=$cleanDiags",
+                ) {
+                    ic.task(":compileKotlin")?.outcome shouldBe clean.task(":compileKotlin")?.outcome
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("task freeCompilerArgs.set(emptyList()) clears extension -Werror and -nowarn") {
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            freeCompilerArgs.add("-Werror")
+                        }
+                    }
+                    tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileKotlin") {
+                        compilerOptions {
+                            freeCompilerArgs.set(emptyList())
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE, "Provider.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_DUP_TWO_SAME, "Provider.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                val icDiags = exactSurefoldLines(ic.output, dir)
+                val cleanDiags = exactSurefoldLines(clean.output, dir)
+                withClue("werrorCleared icDiags=$icDiags cleanDiags=$cleanDiags") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    icDiags shouldBe cleanDiags
+                }
+            }
+
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            freeCompilerArgs.add("-nowarn")
+                        }
+                    }
+                    tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileKotlin") {
+                        compilerOptions {
+                            freeCompilerArgs.set(emptyList())
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_DUP_TWO_UNIQUE, "Provider.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_DUP_TWO_SAME, "Provider.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                val icDiags = exactSurefoldLines(ic.output, dir)
+                val cleanDiags = exactSurefoldLines(clean.output, dir)
+                withClue("nowarnCleared icDiags=$icDiags cleanDiags=$cleanDiags") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    icDiags.any { it.startsWith("w:") && "provided twice" in it } shouldBe true
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("multiple diagnostics match fresh count and order on incremental provider edit") {
+            withTempDirectory { dir ->
+                val wiring =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            allWarningsAsErrors.set(true)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, wiring, PROVIDER_PLAIN_VALID)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", PROVIDER_PLAIN_VALID, "Provider.kt")
+                source(dir, "main", APP_CALLING_PROVIDER, "App.kt")
+                source(dir, "main", APP_SECOND_ROOT, "SecondApp.kt")
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_PLAIN_MISSING, "Provider.kt")
+                val ic = run(dir, "compileKotlin")
+                val clean = run(dir, "clean", "compileKotlin")
+                val icDiags = exactSurefoldLines(ic.output, dir)
+                val cleanDiags = exactSurefoldLines(clean.output, dir)
+                withClue("icDiags=$icDiags cleanDiags=$cleanDiags") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    icDiags.size shouldBe 2
+                    icDiags shouldBe cleanDiags
                 }
             }
         }
@@ -276,19 +544,48 @@ private const val APP_CALLING_PROVIDER =
     "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
 
 private const val PROVIDER_DUP_TWO_UNIQUE =
-    "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Pump\nclass Other\nval firstPump: Module = single<Pump> { Pump() }\nval secondPump: Module = single<Other> { Other() }\n"
+    "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Other\nclass Pump(val other: Other = Other())\nval provider: Module = single<Other> { Other() } + single { other: Other -> Pump(other) }\n"
 
 private const val PROVIDER_DUP_TWO_SAME =
-    "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Pump\nclass Other\nval firstPump: Module = single<Pump> { Pump() }\nval secondPump: Module = single<Pump> { Pump() }\n"
-
-private const val APP_DUP_CALL =
-    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = firstPump + secondPump\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+    "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Other\nclass Pump(val other: Other = Other())\nval provider: Module = single<Other> { Other() } + single { other: Other -> Pump(other) } + single { other: Other -> Pump(other) }\n"
 
 private const val PROVIDER_DUP_TWO_UNIQUE_USED =
     "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Pump\nclass Other\nval firstPump: Module = single<Other> { Other() }\nval secondPump: Module = single { _: Other -> Pump() }\n"
 
 private const val APP_DUP_CALL_USED =
     "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = firstPump + secondPump\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+
+private const val APP_UNREAD =
+    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nimport dev.surefold.app.single\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = listOf(single<Pump> { Pump() }).reduce { a, b -> a + b }\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+
+private const val APP_CONST_SUPPRESS_WARNING =
+    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nconst val SUPPRESS_DUP = \"SUREFOLD_APP_DUPLICATE\"\n@Suppress(SUPPRESS_DUP)\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+
+private const val APP_CONST_SUPPRESS_ERROR =
+    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nconst val SUPPRESS_MISSING = \"SUREFOLD_APP_MISSING\"\n@Suppress(SUPPRESS_MISSING)\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+
+private const val PROVIDER_DUP_AND_MISSING =
+    "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Pump\nclass Other\nclass Missing\nval firstPump: Module = single<Pump> { Pump() }\nval secondPump: Module = single { _: Missing -> Pump() }\n"
+
+private const val APP_SECOND_ROOT =
+    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nobject Second : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+
+private fun compiledSourcesFromLog(output: String, projectDir: Path): List<String> {
+    val root = projectDir.toFile().canonicalPath
+    val iteration = Regex("""\[KOTLIN\] compile iteration: (.+)""").findAll(output).toList()
+    if (iteration.isNotEmpty()) {
+        return iteration
+            .flatMap { it.groupValues[1].split(",") }
+            .map { it.trim().removePrefix("$root/").removePrefix(root).trimStart('/') }
+            .distinct()
+            .sorted()
+    }
+    val all = Regex("""\[KOTLIN\] All kotlin sources: (.+)""").findAll(output).lastOrNull() ?: return emptyList()
+    return all.groupValues[1]
+        .split(",")
+        .map { it.trim().removePrefix("$root/").removePrefix(root).trimStart('/') }
+        .sorted()
+}
 
 private fun exactSurefoldLines(output: String, projectDir: Path): List<String> {
     val root = projectDir.toFile().canonicalPath
