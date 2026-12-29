@@ -245,19 +245,23 @@ object GraphGateMain {
         allWarningsAsErrors: Boolean,
         suppressWarnings: Boolean,
     ): Pair<List<String>, Boolean> {
+        val allFindings =
+            affected
+                .filter { needsGateValidation(it, recompiledFiles, deferredRoots, declarations) }
+                .flatMap { root -> findingsForRoot(root, declarations, suppressWarnings, allWarningsAsErrors) }
+        val hasErrors = allFindings.any { it.severity == FindingSeverity.ERROR }
+        // Match kotlinc 2.5.0: when any ERROR is emitted in the compilation, WARNINGs are omitted (even under -Werror).
+        val emitted = if (hasErrors) allFindings.filter { it.severity == FindingSeverity.ERROR } else allFindings
         val diagnostics = mutableListOf<String>()
         var shouldFail = false
-        for (root in affected.filter { needsGateValidation(it, recompiledFiles, deferredRoots, declarations) }) {
-            val findings = findingsForRoot(root, declarations, suppressWarnings, allWarningsAsErrors)
-            for (finding in findings) {
-                val promotedToError = finding.severity == FindingSeverity.ERROR || allWarningsAsErrors
-                val prefix = if (promotedToError) "e:" else "w:"
-                val displayPath = absolutizePath(finding.at.file, projectRoot)
-                val line = finding.at.line ?: 1
-                val col = finding.at.column ?: 1
-                diagnostics += "$prefix file://$displayPath:$line:$col ${finding.message}"
-                if (promotedToError) shouldFail = true
-            }
+        for (finding in emitted) {
+            val promotedToError = finding.severity == FindingSeverity.ERROR || allWarningsAsErrors
+            val prefix = if (promotedToError) "e:" else "w:"
+            val displayPath = absolutizePath(finding.at.file, projectRoot)
+            val line = finding.at.line ?: 1
+            val col = finding.at.column ?: 1
+            diagnostics += "$prefix file://$displayPath:$line:$col ${finding.message}"
+            if (promotedToError) shouldFail = true
         }
         return diagnostics to shouldFail
     }
@@ -295,21 +299,21 @@ object GraphGateMain {
         allWarningsAsErrors: Boolean,
     ): List<GraphFinding> {
         val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)
-        // Kotlin 2.5 CLICompiler disables -nowarn / suppressWarnings filtering when -Werror is active.
-        val effectiveSuppress = suppressWarnings && !allWarningsAsErrors
-        val findings =
-            validateGraph(
-                    root = root.rootKey,
-                    rootSite = root.rootSite,
-                    fragment = resolved,
-                    unreadSite = root.unreadSite,
-                )
-                // Only warnings may be suppressed by @Suppress or suppressWarnings; compiler errors are never hidden.
-                .filterNot {
-                    it.severity == FindingSeverity.WARNING &&
-                        (effectiveSuppress || it.kind.diagnosticName() in root.suppressed)
-                }
-        return filterSuppressedWarnings(findings)
+        // Kotlin 2.5 CLICompiler disables -nowarn / suppressWarnings CLI filtering when -Werror is active,
+        // whereas source-level @Suppress (by diagnostic name or "warnings") is honoured by FIR regardless of -Werror.
+        val effectiveCliSuppress = suppressWarnings && !allWarningsAsErrors
+        val suppressAllWarnings =
+            effectiveCliSuppress || root.suppressed.any { it.equals("warnings", ignoreCase = true) }
+        return validateGraph(
+                root = root.rootKey,
+                rootSite = root.rootSite,
+                fragment = resolved,
+                unreadSite = root.unreadSite,
+            )
+            .filterNot { finding ->
+                finding.kind.diagnosticName() in root.suppressed ||
+                    (finding.severity == FindingSeverity.WARNING && suppressAllWarnings)
+            }
     }
 
     private fun refsOfExpr(expr: ModuleExpr): Set<DeclKey> =
@@ -450,10 +454,4 @@ object GraphGateMain {
 
     private fun relativizeSite(site: FactSite, projectRoot: Path): FactSite =
         site.copy(file = relativizePath(site.file, projectRoot))
-
-    /** Match `kotlinc` 2.5.0: suppress a WARNING on the exact same source coordinate as an ERROR. */
-    private fun filterSuppressedWarnings(findings: List<GraphFinding>): List<GraphFinding> {
-        val errorSites = findings.filter { it.severity == FindingSeverity.ERROR }.map { it.at }.toSet()
-        return findings.filterNot { it.severity == FindingSeverity.WARNING && it.at in errorSites }
-    }
 }
