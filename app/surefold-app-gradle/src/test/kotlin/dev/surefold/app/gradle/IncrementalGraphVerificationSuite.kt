@@ -38,35 +38,87 @@ object IncrementalGraphVerificationSuite : Suite(concurrent = false) {
                 withClue(edited.output) {
                     edited.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
                     edited.output.contains("this graph was not read here") shouldBe false
-                    dir.resolve("build/classes/kotlin/main/Main.class").toFile().exists() shouldBe true
+                    dir.resolve("build/classes/kotlin/main/probe/Main.class").toFile().exists() shouldBe true
                 }
             }
         }
 
-        test("exact original App.kt:6:35 pair passes run-only edit and fails provider-only edit matching clean") {
-            withTempDirectory { dir ->
-                werrorProject(dir)
-                val appPath = dir.resolve("src/main/kotlin/App.kt").toFile().canonicalPath
+        test(
+            "exact original App.kt:6:35 pair passes run-only edit with identical class bytes " +
+                "and fails provider-only edit matching clean",
+        ) {
+            val evidenceDir = java.nio.file.Files.createTempDirectory("surefold-0325-evidence")
+            withTempDirectory { appIc ->
+                withTempDirectory { appFresh ->
+                    werrorProject(appIc)
+                    werrorProject(appFresh)
+                    runner(appIc, "compileKotlin", "--info").build().task(":compileKotlin")?.outcome shouldBe
+                        TaskOutcome.SUCCESS
 
-                val initial = runner(dir, "compileKotlin").build()
-                initial.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
-                dir.resolve("build/classes/kotlin/main/Main.class").toFile().exists() shouldBe true
+                    val editedApp = EXACT_APP_VALID.replace(" = Unit", " { println(root) }")
+                    source(appIc, "main", editedApp, "App.kt")
+                    source(appFresh, "main", editedApp, "App.kt")
 
-                source(dir, "main", EXACT_APP_RUN_EDITED, "App.kt")
-                val runEdit = runner(dir, "compileKotlin", "--info").build()
-                withClue(runEdit.output) {
-                    runEdit.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
-                    runEdit.output.contains("this graph was not read here") shouldBe false
+                    val appIcRes = runner(appIc, "compileKotlin", "--debug").build()
+                    val appFreshRes = runner(appFresh, "compileKotlin", "--debug").build()
+                    evidenceDir.resolve("app-ic.log").toFile().writeText(appIcRes.output)
+                    evidenceDir.resolve("app-fresh.log").toFile().writeText(appFreshRes.output)
+
+                    val icSources = compiledSourcesFromLog(appIcRes.output, appIc)
+                    val freshSources = compiledSourcesFromLog(appFreshRes.output, appFresh)
+                    withClue("evidenceDir=$evidenceDir icSources=$icSources freshSources=$freshSources") {
+                        appIcRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                        appFreshRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                        exactSurefoldLines(appIcRes.output, appIc) shouldBe emptyList()
+                        exactSurefoldLines(appFreshRes.output, appFresh) shouldBe emptyList()
+                        icSources shouldBe listOf("src/main/kotlin/App.kt")
+                        freshSources shouldBe listOf("src/main/kotlin/App.kt", "src/main/kotlin/Provider.kt")
+                        appIc
+                            .resolve("build/classes/kotlin/main/probe/Main.class")
+                            .toFile()
+                            .readBytes()
+                            .contentEquals(
+                                appFresh.resolve("build/classes/kotlin/main/probe/Main.class").toFile().readBytes(),
+                            ) shouldBe true
+                    }
                 }
+            }
 
-                source(dir, "main", EXACT_PROVIDER_MISSING, "Provider.kt")
-                val providerEdit = run(dir, "compileKotlin")
-                val clean = run(dir, "clean", "compileKotlin")
-                withClue("ic=${providerEdit.output}\nclean=${clean.output}") {
-                    providerEdit.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
-                    providerEdit.output shouldContain "e: file://$appPath:7:35"
-                    providerEdit.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
-                    exactSurefoldLines(providerEdit.output, dir) shouldBe exactSurefoldLines(clean.output, dir)
+            withTempDirectory { provIc ->
+                withTempDirectory { provFresh ->
+                    werrorProject(provIc)
+                    werrorProject(provFresh)
+                    val appPath = provIc.resolve("src/main/kotlin/App.kt").toFile().canonicalPath
+                    runner(provIc, "compileKotlin", "--info").build().task(":compileKotlin")?.outcome shouldBe
+                        TaskOutcome.SUCCESS
+
+                    val editedProvider =
+                        EXACT_PROVIDER_VALID.replace("single<Pump> { Pump() }", "single { _: Missing -> Pump() }")
+                    source(provIc, "main", editedProvider, "Provider.kt")
+                    source(provFresh, "main", editedProvider, "Provider.kt")
+
+                    val provIcRes = run(provIc, "compileKotlin", "--debug")
+                    val provFreshRes = run(provFresh, "compileKotlin", "--debug")
+                    evidenceDir.resolve("provider-ic.log").toFile().writeText(provIcRes.output)
+                    evidenceDir.resolve("provider-fresh.log").toFile().writeText(provFreshRes.output)
+
+                    val icSources = compiledSourcesFromLog(provIcRes.output, provIc)
+                    val freshSources = compiledSourcesFromLog(provFreshRes.output, provFresh)
+                    val icDiags = exactSurefoldLines(provIcRes.output, provIc)
+                    val freshDiags = exactSurefoldLines(provFreshRes.output, provFresh)
+                    withClue(
+                        "evidenceDir=$evidenceDir icSources=$icSources freshSources=$freshSources " +
+                            "icDiags=$icDiags freshDiags=$freshDiags",
+                    ) {
+                        provIcRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                        provFreshRes.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                        provIcRes.output shouldContain "e: file://$appPath:6:35"
+                        provIcRes.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
+                        icDiags.size shouldBe 1
+                        icDiags shouldBe freshDiags
+                        icSources shouldBe listOf("src/main/kotlin/Provider.kt")
+                        freshSources shouldBe listOf("src/main/kotlin/App.kt", "src/main/kotlin/Provider.kt")
+                    }
                 }
             }
         }
@@ -150,20 +202,34 @@ object IncrementalGraphVerificationSuite : Suite(concurrent = false) {
                         val restored = runner(checkoutB, "compileKotlin", "--build-cache").build()
                         withClue(restored.output) {
                             restored.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FROM_CACHE
-                            checkoutB.resolve("build/classes/kotlin/main/Main.class").toFile().exists() shouldBe true
+                            checkoutB.resolve("build/classes/kotlin/main/probe/Main.class").toFile().exists() shouldBe
+                                true
                             checkoutB
                                 .resolve("build/surefold-graph-store/main/committed/committed.bin")
                                 .toFile()
                                 .exists() shouldBe true
                         }
 
-                        // Healthy edit on checkoutB right after FROM_CACHE must pass under -Werror and keep outputs.
+                        // First edit on checkoutB right after FROM_CACHE.
                         source(checkoutB, "main", EXACT_APP_RUN_EDITED, "App.kt")
-                        val edited = runner(checkoutB, "compileKotlin", "--build-cache", "--info").build()
-                        withClue(edited.output) {
-                            edited.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
-                            edited.output.contains("this graph was not read here") shouldBe false
-                            checkoutB.resolve("build/classes/kotlin/main/Main.class").toFile().exists() shouldBe true
+                        val edit1 = runner(checkoutB, "compileKotlin", "--build-cache", "--debug").build()
+                        val edit1Sources = compiledSourcesFromLog(edit1.output, checkoutB)
+                        withClue("edit1Sources=$edit1Sources\n${edit1.output.take(1000)}") {
+                            edit1.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                            edit1.output.contains("this graph was not read here") shouldBe false
+                            checkoutB.resolve("build/classes/kotlin/main/probe/Main.class").toFile().exists() shouldBe
+                                true
+                        }
+
+                        // Second edit (App.kt only) after FROM_CACHE must be strictly incremental (App.kt alone).
+                        val edit2Source = EXACT_APP_VALID.replace(" = Unit", " { println(\"second:\" + root) }")
+                        source(checkoutB, "main", edit2Source, "App.kt")
+                        val edit2 = runner(checkoutB, "compileKotlin", "--build-cache", "--debug").build()
+                        val edit2Sources = compiledSourcesFromLog(edit2.output, checkoutB)
+                        withClue("edit1Sources=$edit1Sources edit2Sources=$edit2Sources") {
+                            edit2.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                            edit2.output.contains("this graph was not read here") shouldBe false
+                            edit2Sources shouldBe listOf("src/main/kotlin/App.kt")
                         }
                     }
                 }
@@ -235,14 +301,33 @@ private fun werrorProject(
 
 private fun exactSurefoldLines(output: String, projectDir: Path): List<String> {
     val root = projectDir.toFile().canonicalPath
+    val pattern = Regex("""([ew]: file://\S+ surefold-app: .+)""")
     return output
         .lineSequence()
-        .filter { (it.startsWith("e: file://") || it.startsWith("w: file://")) && "surefold-app:" in it }
+        .mapNotNull { line -> pattern.find(line)?.groupValues?.get(1) }
         .map { it.replace(root, "<ROOT>") }
         .toList()
 }
 
-// No leading blank line so `override val module: Module = provider` sits at exact App.kt:6:35.
+private fun compiledSourcesFromLog(output: String, projectDir: Path): List<String> {
+    val root = projectDir.toFile().canonicalPath
+    val iteration = Regex("""\[KOTLIN\] compile iteration: (.+)""").findAll(output).toList()
+    if (iteration.isNotEmpty()) {
+        return iteration
+            .flatMap { it.groupValues[1].split(",") }
+            .map { it.trim().removePrefix("$root/").removePrefix(root).trimStart('/') }
+            .distinct()
+            .sorted()
+    }
+    val all = Regex("""\[KOTLIN\] All kotlin sources: (.+)""").findAll(output).lastOrNull() ?: return emptyList()
+    return all.groupValues[1]
+        .split(",")
+        .map { it.trim().removePrefix("$root/").removePrefix(root).trimStart('/') }
+        .sorted()
+}
+
+// Byte-identical to $TMPDIR/opencode/warm.5viVqi/property/valid/src/main/kotlin/{Provider,App}.kt.
+// `override val module: Module = provider` sits at exact App.kt:6:35.
 private const val EXACT_PROVIDER_VALID =
     "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Pump\nclass Missing\nval provider: Module = single<Pump> { Pump() }\n"
 
@@ -250,10 +335,10 @@ private const val EXACT_PROVIDER_MISSING =
     "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Pump\nclass Missing\nval provider: Module = single { _: Missing -> Pump() }\n"
 
 private const val EXACT_APP_VALID =
-    "import dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nimport probe.Pump\nimport probe.provider\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
+    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) = Unit\n}\n"
 
 private const val EXACT_APP_RUN_EDITED =
-    "import dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nimport probe.Pump\nimport probe.provider\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) { val _ = root }\n}\n"
+    "package probe\nimport dev.surefold.app.AppScope\nimport dev.surefold.app.Module\nimport dev.surefold.app.SurefoldApp\nobject Main : SurefoldApp<Pump>() {\n    override val module: Module = provider\n    override fun AppScope.run(root: Pump) { println(root) }\n}\n"
 
 private const val OLD_EXTRA_PROVIDER =
     "package probe\nimport dev.surefold.app.Module\nimport dev.surefold.app.single\nclass Extra\nval oldExtra: Module = single<Extra> { Extra() }\n"
