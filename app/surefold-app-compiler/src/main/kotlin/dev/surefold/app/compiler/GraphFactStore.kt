@@ -41,28 +41,34 @@ internal data class GraphSnapshot(
         (files - deletedFiles) + stagedFiles
 
     /**
-     * Reverse-edge closure from [changedFiles] and [changedTypes] (changed constructors/signatures) to every
-     * transitively affected [AppRoot].
+     * Reverse-edge closure from [changedFiles] and [changedTypes] (changed constructors/signatures) across both
+     * [previous] and current facts to every surviving transitively affected [AppRoot].
      */
-    fun affectedRoots(changedFiles: Set<String>, changedTypes: Set<String> = emptySet()): List<AppRoot> {
-        val index = buildReverseIndex()
-        val affectedDecls = seedAffectedDecls(changedFiles, changedTypes, index.declsByType)
+    fun affectedRoots(
+        changedFiles: Set<String>,
+        changedTypes: Set<String> = emptySet(),
+        previous: GraphSnapshot? = null,
+    ): List<AppRoot> {
+        val index = buildReverseIndex(previous)
+        val affectedDecls = seedAffectedDecls(changedFiles, changedTypes, index.declsByType, previous)
         expandReverse(affectedDecls, index.reverseDecls)
 
+        val surviving = files.values.flatMapTo(mutableSetOf()) { it.roots.map { r -> r.name } }
         val roots = linkedSetOf<AppRoot>()
         changedFiles.forEach { file -> files[file]?.roots?.let(roots::addAll) }
         changedTypes.forEach { type -> index.rootsByType[type]?.let(roots::addAll) }
         affectedDecls.forEach { key -> index.rootsByDecl[key]?.let(roots::addAll) }
-        return roots.sortedBy { it.name }
+        return roots.filter { it.name in surviving }.sortedBy { it.name }
     }
 
-    private fun buildReverseIndex(): ReverseIndex {
+    private fun buildReverseIndex(previous: GraphSnapshot?): ReverseIndex {
         val reverseDecls = mutableMapOf<DeclKey, MutableSet<DeclKey>>()
         val rootsByDecl = mutableMapOf<DeclKey, MutableList<AppRoot>>()
         val declsByType = mutableMapOf<String, MutableSet<DeclKey>>()
         val rootsByType = mutableMapOf<String, MutableList<AppRoot>>()
 
-        for (facts in files.values) {
+        val allFacts = files.values + previous?.files?.values.orEmpty()
+        for (facts in allFacts) {
             for ((key, decl) in facts.declarations) {
                 refsOf(decl.expr).forEach { reverseDecls.getOrPut(it) { mutableSetOf() } += key }
                 typesOf(decl.expr).forEach { declsByType.getOrPut(it) { mutableSetOf() } += key }
@@ -87,23 +93,29 @@ internal data class GraphSnapshot(
         changedFiles: Set<String>,
         changedTypes: Set<String>,
         declsByType: Map<String, Set<DeclKey>>,
+        previous: GraphSnapshot?,
     ): MutableSet<DeclKey> {
         val seeded = mutableSetOf<DeclKey>()
-        changedFiles.forEach { file -> files[file]?.declarations?.keys?.let(seeded::addAll) }
+        changedFiles.forEach { file ->
+            files[file]?.declarations?.keys?.let(seeded::addAll)
+            previous?.files?.get(file)?.declarations?.keys?.let(seeded::addAll)
+        }
         changedTypes.forEach { type -> declsByType[type]?.let(seeded::addAll) }
         return seeded
     }
 }
 
 /**
- * Staging and committed fact store backed by `staging.bin` and `committed.bin` (spec 0325).
+ * Staging and committed fact store backed by per-attempt `staging-<id>.bin` and `committed.bin` (spec 0325).
  *
- * Only a passing `compileKotlin` calls [commit]; failed builds call [abortStaging] so committed state never becomes
- * stale or corrupt.
+ * Only a passing `compileKotlin` calls [commit] for its own [attemptId] and [expectedFingerprint]; missing, corrupt,
+ * stale, replaced, or mismatched staging is rejected and never overwrites `committed.bin`.
  */
 internal class GraphFactStore(private val directory: Path) {
-    private val stagingFile: Path = directory.resolve("staging.bin")
     private val committedFile: Path = directory.resolve("committed.bin")
+
+    fun stagingFileFor(attemptId: String): Path =
+        directory.resolve("staging-${sha256Hex(attemptId).take(ATTEMPT_HASH_LENGTH)}.bin")
 
     fun loadCommitted(expectedFingerprint: String, restoredFromCache: Boolean = false): LoadResult {
         if (restoredFromCache) return LoadResult.Fallback("cache restore requires fresh graph analysis")
@@ -126,24 +138,42 @@ internal class GraphFactStore(private val directory: Path) {
         }
     }
 
-    fun stage(snapshot: GraphSnapshot) {
+    fun stage(snapshot: GraphSnapshot, attemptId: String) {
         Files.createDirectories(directory)
-        val tmp = directory.resolve("staging.bin.tmp")
+        val stagingFile = stagingFileFor(attemptId)
+        val tmp = directory.resolve("${stagingFile.fileName}.tmp")
         Files.write(tmp, encodeSnapshot(snapshot))
         moveReplacing(tmp, stagingFile)
     }
 
-    fun commit(): Boolean {
+    fun commit(attemptId: String, expectedFingerprint: String): Boolean {
+        val stagingFile = stagingFileFor(attemptId)
         if (!Files.exists(stagingFile)) return false
+        val bytes =
+            try {
+                Files.readAllBytes(stagingFile)
+            } catch (_: Exception) {
+                abortStaging(attemptId)
+                return false
+            }
+        val decoded = decodeSnapshot(bytes)
+        if (decoded !is LoadResult.Ready || decoded.snapshot.inputFingerprint != expectedFingerprint) {
+            abortStaging(attemptId)
+            return false
+        }
         moveReplacing(stagingFile, committedFile)
+        Files.deleteIfExists(directory.resolve("${stagingFile.fileName}.tmp"))
         return true
     }
 
-    fun abortStaging() {
+    fun abortStaging(attemptId: String) {
+        val stagingFile = stagingFileFor(attemptId)
         Files.deleteIfExists(stagingFile)
-        Files.deleteIfExists(directory.resolve("staging.bin.tmp"))
+        Files.deleteIfExists(directory.resolve("${stagingFile.fileName}.tmp"))
     }
 }
+
+private const val ATTEMPT_HASH_LENGTH = 16
 
 private fun moveReplacing(source: Path, target: Path) {
     try {

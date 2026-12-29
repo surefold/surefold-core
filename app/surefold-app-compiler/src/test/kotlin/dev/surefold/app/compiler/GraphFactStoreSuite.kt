@@ -94,8 +94,9 @@ object GraphFactStoreSuite : Suite() {
                         sourceHashes = hashes,
                         files = mapOf("provider/P.kt" to providerFacts, "app/App.kt" to appFacts),
                     ),
+                    attemptId = "attempt-1",
                 )
-                store.commit() shouldBe true
+                store.commit(attemptId = "attempt-1", expectedFingerprint = "fp-1") shouldBe true
 
                 val loaded = store.loadCommitted("fp-1")
                 (loaded is LoadResult.Ready) shouldBe true
@@ -106,12 +107,65 @@ object GraphFactStoreSuite : Suite() {
 
                 // A failed build writes staging, then aborts: committed state remains intact.
                 val badHashes = hashes + ("app/App.kt" to sha256Hex("a2-broken"))
-                store.stage(snapshot.copy(sourceHashes = badHashes, files = emptyMap()))
-                store.abortStaging()
-                Files.exists(dir.resolve("staging.bin")) shouldBe false
+                store.stage(snapshot.copy(sourceHashes = badHashes, files = emptyMap()), attemptId = "attempt-fail")
+                store.abortStaging(attemptId = "attempt-fail")
+                Files.exists(store.stagingFileFor("attempt-fail")) shouldBe false
                 val afterAbort = store.loadCommitted("fp-1") as LoadResult.Ready
                 afterAbort.snapshot.sourceHashes shouldBe hashes
                 afterAbort.snapshot.files shouldBe mapOf("provider/P.kt" to providerFacts, "app/App.kt" to appFacts)
+            } finally {
+                dir.toFile().deleteRecursively()
+            }
+        }
+
+        test("interrupted, stale, other-attempt, wrong-fingerprint, corrupt, or partial staging never overwrites A") {
+            val dir = createTempDirectory("surefold-graph-store")
+            try {
+                val storeA = GraphFactStore(dir)
+                val snapA =
+                    GraphSnapshot(
+                        inputFingerprint = "fp-1",
+                        sourceHashes = mapOf("a.kt" to sha256Hex("A")),
+                        files = mapOf("a.kt" to FileGraphFacts("a.kt", emptyMap(), emptyList())),
+                    )
+                storeA.stage(snapA, attemptId = "attempt-a")
+                storeA.commit(attemptId = "attempt-a", expectedFingerprint = "fp-1") shouldBe true
+
+                // Separate compiler process stages B and is interrupted before abort.
+                val compilerB = GraphFactStore(dir)
+                val snapB = snapA.copy(sourceHashes = mapOf("a.kt" to sha256Hex("B")))
+                compilerB.stage(snapB, attemptId = "attempt-b")
+
+                // Later Gradle process commits attempt-c with no new staging -> must NOT promote B.
+                val gradleC = GraphFactStore(dir)
+                gradleC.commit(attemptId = "attempt-c", expectedFingerprint = "fp-1") shouldBe false
+                (gradleC.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapA
+
+                // Wrong fingerprint for attempt-b -> rejected, A preserved.
+                gradleC.commit(attemptId = "attempt-b", expectedFingerprint = "fp-other") shouldBe false
+                (gradleC.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapA
+
+                // Corrupt staging for attempt-d -> rejected, A preserved.
+                val stagingD = gradleC.stagingFileFor("attempt-d")
+                Files.write(stagingD, byteArrayOf(1, 2, 3))
+                gradleC.commit(attemptId = "attempt-d", expectedFingerprint = "fp-1") shouldBe false
+                (gradleC.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapA
+
+                // Replaced/bit-flipped staging for attempt-e -> rejected, A preserved.
+                gradleC.stage(snapB, attemptId = "attempt-e")
+                val stagingE = gradleC.stagingFileFor("attempt-e")
+                val bytes = stagingE.readBytes()
+                bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0xFF).toByte()
+                stagingE.writeBytes(bytes)
+                gradleC.commit(attemptId = "attempt-e", expectedFingerprint = "fp-1") shouldBe false
+                (gradleC.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapA
+
+                // Valid new attempt across separate compiler/Gradle store instances promotes cleanly.
+                val compilerF = GraphFactStore(dir)
+                compilerF.stage(snapB, attemptId = "attempt-f")
+                val gradleF = GraphFactStore(dir)
+                gradleF.commit(attemptId = "attempt-f", expectedFingerprint = "fp-1") shouldBe true
+                (gradleF.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapB
             } finally {
                 dir.toFile().deleteRecursively()
             }
@@ -127,8 +181,8 @@ object GraphFactStoreSuite : Suite() {
                         sourceHashes = mapOf("a.kt" to sha256Hex("a")),
                         files = mapOf("a.kt" to FileGraphFacts("a.kt", emptyMap(), emptyList())),
                     )
-                store.stage(snapshot)
-                store.commit() shouldBe true
+                store.stage(snapshot, attemptId = "fp-test")
+                store.commit(attemptId = "fp-test", expectedFingerprint = "fp-1") shouldBe true
 
                 val wrongFp = store.loadCommitted("fp-2")
                 (wrongFp is LoadResult.Fallback) shouldBe true
@@ -275,6 +329,118 @@ object GraphFactStoreSuite : Suite() {
             merged.containsKey("p/Old.kt") shouldBe false
             merged.containsKey("p/New.kt") shouldBe true
             merged.containsKey("p/Keep.kt") shouldBe true
+        }
+
+        test("reverse selection retains surviving roots across deletion, rename, removal, replacement, and private") {
+            val site = FactSite("x.kt", 1, 1)
+            val leaf = DeclKey(DeclKind.PROPERTY, "p/leaf")
+            val mid = DeclKey(DeclKind.PROPERTY, "p/mid")
+            val privOne = DeclKey(DeclKind.PROPERTY, "p/secret", file = "p/One.kt")
+            val privTwo = DeclKey(DeclKind.PROPERTY, "p/secret", file = "p/Two.kt")
+            val pubOne = DeclKey(DeclKind.PROPERTY, "p/one")
+            val pubTwo = DeclKey(DeclKind.PROPERTY, "p/two")
+
+            val previous =
+                GraphSnapshot(
+                    inputFingerprint = "fp-1",
+                    sourceHashes = emptyMap(),
+                    files =
+                        mapOf(
+                            "p/Leaf.kt" to
+                                FileGraphFacts(
+                                    "p/Leaf.kt",
+                                    mapOf(leaf to ModuleDecl(leaf, ModuleExpr.Nodes(nodes("t.Leaf")), site)),
+                                    emptyList(),
+                                ),
+                            "p/Mid.kt" to
+                                FileGraphFacts(
+                                    "p/Mid.kt",
+                                    mapOf(mid to ModuleDecl(mid, ModuleExpr.Ref("p/leaf", site), site)),
+                                    emptyList(),
+                                ),
+                            "p/One.kt" to
+                                FileGraphFacts(
+                                    "p/One.kt",
+                                    mapOf(
+                                        privOne to ModuleDecl(privOne, ModuleExpr.Nodes(nodes("t.One")), site),
+                                        pubOne to
+                                            ModuleDecl(
+                                                pubOne,
+                                                ModuleExpr.Ref("p/secret", site, DeclKind.PROPERTY, "p/One.kt"),
+                                                site,
+                                            ),
+                                    ),
+                                    emptyList(),
+                                ),
+                            "p/Two.kt" to
+                                FileGraphFacts(
+                                    "p/Two.kt",
+                                    mapOf(
+                                        privTwo to ModuleDecl(privTwo, ModuleExpr.Nodes(nodes("t.Two")), site),
+                                        pubTwo to
+                                            ModuleDecl(
+                                                pubTwo,
+                                                ModuleExpr.Ref("p/secret", site, DeclKind.PROPERTY, "p/Two.kt"),
+                                                site,
+                                            ),
+                                    ),
+                                    emptyList(),
+                                ),
+                            "app/App.kt" to rootFile("app/App.kt", "app.App", "t.App", ModuleExpr.Ref("p/mid", site)),
+                            "app/One.kt" to rootFile("app/One.kt", "app.One", "t.One", ModuleExpr.Ref("p/one", site)),
+                            "app/Two.kt" to rootFile("app/Two.kt", "app.Two", "t.Two", ModuleExpr.Ref("p/two", site)),
+                        ),
+                )
+
+            // Deletion: Leaf.kt removed while App -> Mid -> Leaf remains.
+            val afterDelete =
+                previous.copy(files = previous.merge(stagedFiles = emptyMap(), deletedFiles = setOf("p/Leaf.kt")))
+            afterDelete.affectedRoots(changedFiles = setOf("p/Leaf.kt"), previous = previous).map { it.name } shouldBe
+                listOf("app.App")
+
+            // Rename: Leaf.kt renamed to LeafRenamed.kt.
+            val renamedLeaf =
+                FileGraphFacts(
+                    "p/LeafRenamed.kt",
+                    mapOf(leaf to ModuleDecl(leaf, ModuleExpr.Nodes(nodes("t.Leaf")), site)),
+                    emptyList(),
+                )
+            val afterRename =
+                previous.copy(
+                    files =
+                        previous.merge(
+                            stagedFiles = mapOf("p/LeafRenamed.kt" to renamedLeaf),
+                            deletedFiles = setOf("p/Leaf.kt"),
+                        ),
+                )
+            afterRename.affectedRoots(changedFiles = setOf("p/Leaf.kt", "p/LeafRenamed.kt"), previous = previous).map {
+                it.name
+            } shouldBe listOf("app.App")
+
+            // Declaration removal inside Leaf.kt: file still exists but `p/leaf` is gone.
+            val emptyLeaf = FileGraphFacts("p/Leaf.kt", emptyMap(), emptyList())
+            val afterRemoval = previous.copy(files = previous.files + ("p/Leaf.kt" to emptyLeaf))
+            afterRemoval.affectedRoots(changedFiles = setOf("p/Leaf.kt"), previous = previous).map { it.name } shouldBe
+                listOf("app.App")
+
+            // Private declaration removal in One.kt selects app.One only, never app.Two.
+            val oneWithoutSecret =
+                FileGraphFacts(
+                    "p/One.kt",
+                    mapOf(
+                        pubOne to
+                            ModuleDecl(
+                                pubOne,
+                                ModuleExpr.Ref("p/secret", site, DeclKind.PROPERTY, "p/One.kt"),
+                                site,
+                            ),
+                    ),
+                    emptyList(),
+                )
+            val afterPrivateEdit = previous.copy(files = previous.files + ("p/One.kt" to oneWithoutSecret))
+            afterPrivateEdit.affectedRoots(changedFiles = setOf("p/One.kt"), previous = previous).map {
+                it.name
+            } shouldBe listOf("app.One")
         }
     }
 }
