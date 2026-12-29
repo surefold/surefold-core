@@ -44,6 +44,7 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
                 val clean = run(dir, "clean", "compileKotlin", "--debug")
                 val icSources = compiledSourcesFromLog(ic.output, dir)
                 val cleanSources = compiledSourcesFromLog(clean.output, dir)
+                // Kotlin 2.5 IC recompiles Pump.kt, Provider.kt, and App.kt when Pump's constructor ABI changes.
                 withClue("icSources=$icSources cleanSources=$cleanSources\nic=${ic.output}\nclean=${clean.output}") {
                     ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                     clean.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
@@ -134,7 +135,7 @@ object IncrementalGraphEdgeGateSuite : Suite(concurrent = false) {
                             failed.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                             failed.output shouldContain "e: file://$appPath:6:35"
                             failed.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
-                            failedSources.any { it.endsWith("shared/Provider.kt") } shouldBe true
+                            failedSources shouldBe listOf("../shared/Provider.kt")
                         }
                     }
                 }

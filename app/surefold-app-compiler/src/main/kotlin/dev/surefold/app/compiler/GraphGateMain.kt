@@ -302,8 +302,7 @@ object GraphGateMain {
         // Kotlin 2.5 CLICompiler disables -nowarn / suppressWarnings CLI filtering when -Werror is active,
         // whereas source-level @Suppress (by diagnostic name or "warnings") is honoured by FIR regardless of -Werror.
         val effectiveCliSuppress = suppressWarnings && !allWarningsAsErrors
-        val suppressAllWarnings =
-            effectiveCliSuppress || root.suppressed.any { it.equals("warnings", ignoreCase = true) }
+        val suppressAllWarnings = effectiveCliSuppress || "warnings" in root.suppressed
         return validateGraph(
                 root = root.rootKey,
                 rootSite = root.rootSite,
@@ -311,7 +310,8 @@ object GraphGateMain {
                 unreadSite = root.unreadSite,
             )
             .filterNot { finding ->
-                finding.kind.diagnosticName() in root.suppressed ||
+                val diagName = finding.kind.diagnosticName()
+                root.suppressed.any { it.equals(diagName, ignoreCase = true) } ||
                     (finding.severity == FindingSeverity.WARNING && suppressAllWarnings)
             }
     }
