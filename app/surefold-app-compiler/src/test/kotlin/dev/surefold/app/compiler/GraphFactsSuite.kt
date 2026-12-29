@@ -334,6 +334,8 @@ object GraphFactsSuite : Suite() {
                         column = 62,
                     ),
                 )
+            // Direct Reader.kt folds `branch.or(acc)`, so raw findings come out [16:62, 16:46]; kotlinc emits sorted.
+            val expectedRaw = expected.reversed()
 
             val merged =
                 extractAndValidateSplit(
@@ -343,7 +345,7 @@ object GraphFactsSuite : Suite() {
             withClue("fresh=${fresh.output}\nmerged=${merged.findings.map { it.normalize() }}") {
                 fresh.succeeded shouldBe false
                 reported.map { it.normalize() } shouldBe expected
-                merged.findings.map { it.normalize() } shouldBe expected
+                merged.findings.map { it.normalize() } shouldBe expectedRaw
             }
         }
 
@@ -417,7 +419,7 @@ object GraphFactsSuite : Suite() {
                     appSource = FUNCTION_APP,
                 )
             val providerDecls = split.providerFacts.values.flatMap { it.declarations.keys }
-            providerDecls shouldBe listOf("provider/pumpModule")
+            providerDecls.map { it.callableId } shouldBe listOf("provider/pumpModule")
             val root = split.appFacts.roots.single()
             val resolved = resolveExpr(root.expr, split.appFacts.declarations, split.appFacts.file)
             validateGraph(
@@ -427,6 +429,202 @@ object GraphFactsSuite : Suite() {
                     unreadSite = root.unreadSite,
                 )
                 .map { it.normalize() } shouldBe expected
+        }
+
+        test(
+            "choice with unused binding anchors unreachable at first branch matching Reader.kt branch.or(acc)",
+        ) {
+            val files =
+                mapOf(
+                    "app/App.kt" to CHOICE_UNREACHABLE_APP,
+                    "provider/First.kt" to FIRST_PUMP,
+                    "provider/Second.kt" to SECOND_PUMP,
+                )
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_PREFIX}nothing reaches Pump, and it is built on every start",
+                        fileSuffix = "app/App.kt",
+                        // Line 16: `(if (flag) firstPump else secondPump) + single<Root> { Root() }`.
+                        // `branch.or(acc)` keeps the first branch's site (`firstPump`, col 46).
+                        line = 16,
+                        column = 46,
+                    ),
+                )
+
+            val merged =
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/First.kt" to FIRST_PUMP, "provider/Second.kt" to SECOND_PUMP),
+                    appSource = CHOICE_UNREACHABLE_APP,
+                )
+            withClue("fresh=${fresh.output}\nmerged=${merged.findings.map { it.normalize() }}") {
+                fresh.succeeded shouldBe true
+                reported.map { it.normalize() } shouldBe expected
+                merged.findings.map { it.normalize() } shouldBe expected
+            }
+        }
+
+        test("genuine unread graph ignores ::class in annotation before object") {
+            val compiled =
+                compileWithPrecompiledProvider(
+                    providerSource = PRECOMPILED_PROVIDER,
+                    appSource = CLASS_REF_ANNOTATED_UNREAD_APP,
+                )
+            val reported = compiled.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_UNREAD_PREFIX}provider/pump, which has no source here",
+                        fileSuffix = "app/App.kt",
+                        // Line 16 is `internal object Demo`: must skip `@Tag(Foo::class)` on line 15.
+                        line = 16,
+                        column = 10,
+                    ),
+                )
+
+            val appFacts =
+                extractFactsWithPrecompiledProvider(
+                        providerFiles = mapOf("provider/Provider.kt" to PRECOMPILED_PROVIDER),
+                        appSource = CLASS_REF_ANNOTATED_UNREAD_APP,
+                    )
+                    .appFacts
+            val root = appFacts.roots.single()
+            val resolved = resolveExpr(root.expr, appFacts.declarations, appFacts.file)
+            val findings =
+                validateGraph(
+                    root = root.rootKey,
+                    rootSite = root.rootSite,
+                    fragment = resolved,
+                    unreadSite = root.unreadSite,
+                )
+            withClue("fresh=${compiled.output}\nmerged=${findings.map { it.normalize() }}") {
+                compiled.succeeded shouldBe true
+                reported.map { it.normalize() } shouldBe expected
+                findings.map { it.normalize() } shouldBe expected
+            }
+        }
+
+        test("nested object provider, nested app root, and same-named val/fun do not collide") {
+            val files =
+                mapOf(
+                    "app/App.kt" to NESTED_APP,
+                    "provider/Nested.kt" to NESTED_PROVIDER,
+                )
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it",
+                        fileSuffix = "app/App.kt",
+                        line = 16,
+                        column = 39,
+                    ),
+                )
+
+            val split =
+                extractFactsWithPrecompiledProvider(
+                    providerFiles = mapOf("provider/Nested.kt" to NESTED_PROVIDER),
+                    appSource = NESTED_APP,
+                )
+            val providerKeys = split.providerFacts.values.flatMap { it.declarations.keys }.toSet()
+            providerKeys.any { it.callableId == "provider/Providers.pump" && it.kind == DeclKind.PROPERTY } shouldBe
+                true
+            providerKeys.any { it.callableId == "provider/pump" && it.kind == DeclKind.PROPERTY } shouldBe true
+            providerKeys.any { it.callableId == "provider/pump" && it.kind == DeclKind.FUNCTION } shouldBe true
+
+            val declarations = buildMap {
+                split.providerFacts.values.forEach { putAll(it.declarations) }
+                putAll(split.appFacts.declarations)
+            }
+            val root = split.appFacts.roots.single()
+            root.name shouldBe "app.Outer.Inner"
+            val resolved = resolveExpr(root.expr, declarations, split.appFacts.file)
+            val findings =
+                validateGraph(
+                    root = root.rootKey,
+                    rootSite = root.rootSite,
+                    fragment = resolved,
+                    unreadSite = root.unreadSite,
+                )
+            withClue("fresh=${fresh.output}\nmerged=${findings.map { it.normalize() }}") {
+                fresh.succeeded shouldBe false
+                reported.map { it.normalize() } shouldBe expected
+                findings.map { it.normalize() } shouldBe expected
+            }
+        }
+
+        test("repeated identical missing need sites deduplicate while distinct sites stay separate") {
+            val rootSite = FactSite("app/App.kt", line = 1, column = 1)
+            val siteA = FactSite("app/App.kt", line = 5, column = 10)
+            val siteB = FactSite("app/App.kt", line = 6, column = 12)
+            val fragment =
+                GraphFragment(
+                    provides = mapOf(ROOT to rootSite, PUMP to rootSite),
+                    needs =
+                        listOf(
+                            FactNeed(by = ROOT, key = PUMP, at = rootSite),
+                            FactNeed(by = PUMP, key = MISSING, at = siteA),
+                            FactNeed(by = PUMP, key = MISSING, at = siteA),
+                            FactNeed(by = PUMP, key = MISSING, at = siteB),
+                        ),
+                )
+            val findings = validateGraph(root = ROOT, rootSite = rootSite, fragment = fragment)
+            findings.map { it.at } shouldBe listOf(siteA, siteB)
+        }
+
+        test("pumpModule plus pumpModule compares raw findings and kotlinc emitted diagnostics separately") {
+            val files = mapOf("app/App.kt" to DUPLICATE_MISSING_APP, "provider/Provider.kt" to MISSING_PROVIDER)
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expectedEmitted =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it",
+                        fileSuffix = "app/App.kt",
+                        line = 15,
+                        column = 35,
+                    ),
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it",
+                        fileSuffix = "app/App.kt",
+                        line = 15,
+                        column = 48,
+                    ),
+                )
+            val expectedRaw =
+                expectedEmitted +
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_PREFIX}Pump is provided twice; this one wins over App.kt:15",
+                        fileSuffix = "app/App.kt",
+                        line = 15,
+                        column = 48,
+                    )
+
+            val merged =
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/Provider.kt" to MISSING_PROVIDER),
+                    appSource = DUPLICATE_MISSING_APP,
+                )
+            withClue("fresh=${fresh.output}\nmerged=${merged.findings.map { it.normalize() }}") {
+                fresh.succeeded shouldBe false
+                // kotlinc 2.5.0 drops the DUPLICATE WARNING on the exact same source element as an ERROR.
+                reported.map { it.normalize() } shouldBe expectedEmitted
+                // validateGraph preserves all 3 raw findings for the eventual completion gate (entry 3).
+                merged.findings.map { it.normalize() } shouldBe expectedRaw
+            }
         }
 
         test("FindingKind severity table matches SurefoldDiagnostics severities") {
@@ -1055,6 +1253,108 @@ import dev.surefold.app.Module
 import dev.surefold.app.single
 
 fun pumpModule(): Module = single { _: Missing -> Pump() }
+"""
+
+private const val CHOICE_UNREACHABLE_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.firstPump
+import provider.secondPump
+
+class Root
+class Pump(val label: String)
+
+internal object Demo : SurefoldApp<Root>() {
+    private val flag = true
+    override val module: Module = (if (flag) firstPump else secondPump) + single<Root> { Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val CLASS_REF_ANNOTATED_UNREAD_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import kotlin.reflect.KClass
+import provider.Root
+import provider.pump
+
+annotation class Tag(val target: KClass<*>)
+class Foo
+
+@Tag(Foo::class)
+internal object Demo : SurefoldApp<Root>() {
+    override val module: Module = pump + single<Root> { Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val NESTED_PROVIDER =
+    """
+package provider
+
+import app.Missing
+import app.Pump
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+object Providers {
+    val pump: Module = single { _: Missing -> Pump() }
+}
+
+val pump: Module = single<Pump> { Pump() }
+fun pump(): Module = single<Pump> { Pump() }
+"""
+
+private const val NESTED_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.Providers
+
+class Root
+class Pump
+class Missing
+
+object Outer {
+    internal object Inner : SurefoldApp<Root>() {
+        override val module: Module = Providers.pump + single { _: Pump -> Root() }
+        override fun AppScope.run(root: Root) = Unit
+    }
+}
+"""
+
+private const val DUPLICATE_MISSING_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.pumpModule
+
+class Root
+class Pump
+class Missing
+
+internal object Demo : SurefoldApp<Root>() {
+    override val module: Module = pumpModule + pumpModule + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
 """
 
 private const val FUNCTION_APP =

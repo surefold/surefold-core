@@ -399,15 +399,32 @@ private val MODULE_PROP_NAME = Name.identifier("module")
 internal fun extractFileFacts(file: FirFile): FileGraphFacts {
     val path = filePath(file) ?: "unknown"
     val sites = mutableMapOf<Int, KtSourceElement>()
-    val declarations = linkedMapOf<String, ModuleDecl>()
+    val declarations = linkedMapOf<DeclKey, ModuleDecl>()
     val roots = mutableListOf<AppRoot>()
 
     for (declaration in file.declarations) {
-        extractModuleDecl(declaration, file, path, sites)?.let { declarations[it.callableId] = it }
-        extractAppRoot(declaration, file, path, sites)?.let { roots += it }
+        collectFileFacts(declaration, file, path, sites, declarations, roots)
     }
 
     return FileGraphFacts(file = path, declarations = declarations, roots = roots)
+}
+
+@OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
+private fun collectFileFacts(
+    declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
+    file: FirFile,
+    path: String,
+    sites: MutableMap<Int, KtSourceElement>,
+    declarations: MutableMap<DeclKey, ModuleDecl>,
+    roots: MutableList<AppRoot>,
+) {
+    extractModuleDecl(declaration, file, path, sites)?.let { declarations[it.key] = it }
+    extractAppRoot(declaration, file, path, sites)?.let { roots += it }
+    if (declaration is org.jetbrains.kotlin.fir.declarations.FirRegularClass) {
+        for (nested in declaration.declarations) {
+            collectFileFacts(nested, file, path, sites, declarations, roots)
+        }
+    }
 }
 
 private fun extractModuleDecl(
@@ -422,8 +439,8 @@ private fun extractModuleDecl(
                 ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
                 ?.let { init ->
                     val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
-                    val id = declaration.symbol.callableId.toString()
-                    ModuleDecl(id, readExpr(init, file, sites), at)
+                    val key = DeclKey(DeclKind.PROPERTY, declaration.symbol.callableId.toString())
+                    ModuleDecl(key, readExpr(init, file, sites), at)
                 }
 
         is org.jetbrains.kotlin.fir.declarations.FirNamedFunction ->
@@ -432,8 +449,8 @@ private fun extractModuleDecl(
                 ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
                 ?.let { body ->
                     val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
-                    val id = declaration.symbol.callableId.toString()
-                    ModuleDecl(id, readExpr(body, file, sites), at)
+                    val key = DeclKey(DeclKind.FUNCTION, declaration.symbol.callableId.toString())
+                    ModuleDecl(key, readExpr(body, file, sites), at)
                 }
 
         else -> null

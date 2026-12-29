@@ -258,11 +258,27 @@ private tailrec fun reached(edges: Map<String, List<String>>, found: Set<String>
 /** What a started graph hands its nodes without any module providing it; `surefold-app` says the same. */
 internal val RUNTIME_PROVIDED: Set<String> = setOf("dev.surefold.app.HealthRegistry")
 
+/** Distinguishes properties and functions sharing the same callable ID (spec 0325). */
+internal enum class DeclKind {
+    PROPERTY,
+    FUNCTION,
+}
+
+/** Unique declaration key within a project's graph facts so `val pump` and `fun pump()` never overwrite each other. */
+internal data class DeclKey(val kind: DeclKind, val callableId: String)
+
 /** Serializable per-file module expression extracted from `Reader` without crossing file boundaries (spec 0325). */
 internal sealed interface ModuleExpr {
     data class Nodes(val fragment: GraphFragment) : ModuleExpr
 
-    data class Ref(val callableId: String, val at: FactSite) : ModuleExpr
+    data class Ref(
+        val callableId: String,
+        val at: FactSite,
+        val kind: DeclKind = DeclKind.PROPERTY,
+    ) : ModuleExpr {
+        val key: DeclKey
+            get() = DeclKey(kind, callableId)
+    }
 
     data class Plus(val left: ModuleExpr, val right: ModuleExpr) : ModuleExpr
 
@@ -277,8 +293,12 @@ internal sealed interface ModuleExpr {
     data class Unread(val reason: String, val at: FactSite) : ModuleExpr
 }
 
-/** One top-level `Module` property or function declaration captured from a single source file. */
-internal data class ModuleDecl(val callableId: String, val expr: ModuleExpr, val at: FactSite)
+/** One `Module` property or function declaration captured from a single source file (top-level or nested). */
+internal data class ModuleDecl(
+    val key: DeclKey,
+    val expr: ModuleExpr,
+    val at: FactSite,
+)
 
 /** One `SurefoldApp` root captured from a single source file with its exact `rootSite` and `unreadSite`. */
 internal data class AppRoot(
@@ -292,7 +312,7 @@ internal data class AppRoot(
 /** Per-file graph facts captured during analysis without reading across file boundaries (spec 0325). */
 internal data class FileGraphFacts(
     val file: String,
-    val declarations: Map<String, ModuleDecl>,
+    val declarations: Map<DeclKey, ModuleDecl>,
     val roots: List<AppRoot>,
 )
 
@@ -302,10 +322,10 @@ internal data class FileGraphFacts(
  */
 internal fun resolveExpr(
     expr: ModuleExpr,
-    declarations: Map<String, ModuleDecl>,
+    declarations: Map<DeclKey, ModuleDecl>,
     currentFile: String,
     anchor: FactSite? = null,
-    seen: Set<String> = emptySet(),
+    seen: Set<DeclKey> = emptySet(),
 ): GraphFragment =
     when (expr) {
         is ModuleExpr.Nodes -> if (anchor != null) expr.fragment.anchor(anchor) else expr.fragment
@@ -328,9 +348,10 @@ internal fun resolveExpr(
             left.overriding(GraphFragment(provides = mapOf(LAYERED_KEY to site)))
         }
 
+        // Match `Reader.kt`'s exact fold direction (`branch.or(acc)`) so choice anchors and raw finding order agree.
         is ModuleExpr.Choice ->
             expr.branches.fold(GraphFragment()) { acc, branch ->
-                acc.or(resolveExpr(branch, declarations, currentFile, anchor, seen))
+                resolveExpr(branch, declarations, currentFile, anchor, seen).or(acc)
             }
 
         is ModuleExpr.BoundTo -> resolveExpr(expr.left, declarations, currentFile, anchor, seen).keyedAs(expr.key)
@@ -338,25 +359,24 @@ internal fun resolveExpr(
 
 private fun resolveRef(
     expr: ModuleExpr.Ref,
-    declarations: Map<String, ModuleDecl>,
+    declarations: Map<DeclKey, ModuleDecl>,
     currentFile: String,
     anchor: FactSite?,
-    seen: Set<String>,
+    seen: Set<DeclKey>,
 ): GraphFragment {
-    if (expr.callableId in seen) return GraphFragment(unread = "${expr.callableId}, which refers to itself")
-    val decl =
-        declarations[expr.callableId] ?: return GraphFragment(unread = "${expr.callableId}, which has no source here")
+    if (expr.key in seen) return GraphFragment(unread = "${expr.callableId}, which refers to itself")
+    val decl = declarations[expr.key] ?: return GraphFragment(unread = "${expr.callableId}, which has no source here")
     val nextAnchor = if (decl.at.file == currentFile) null else anchor ?: expr.at
-    val resolved = resolveExpr(decl.expr, declarations, decl.at.file, nextAnchor, seen + expr.callableId)
+    val resolved = resolveExpr(decl.expr, declarations, decl.at.file, nextAnchor, seen + expr.key)
     return if (nextAnchor != null) resolved.anchor(nextAnchor) else resolved
 }
 
 private fun resolvePlus(
     expr: ModuleExpr.Plus,
-    declarations: Map<String, ModuleDecl>,
+    declarations: Map<DeclKey, ModuleDecl>,
     currentFile: String,
     anchor: FactSite?,
-    seen: Set<String>,
+    seen: Set<DeclKey>,
 ): GraphFragment {
     val left = resolveExpr(expr.left, declarations, currentFile, anchor, seen)
     val right = resolveExpr(expr.right, declarations, currentFile, anchor, seen)

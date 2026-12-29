@@ -199,8 +199,37 @@ private fun skipNonCode(text: String, index: Int): Int? =
 
         text[index] == '\'' -> skipQuoted(text, index, '\'')
 
+        text[index] == '@' -> skipAnnotation(text, index)
+
         else -> null
     }
+
+/** Skip an annotation token including its balanced parenthesised argument list (e.g. `@Tag(Foo::class)`). */
+private fun skipAnnotation(text: String, start: Int): Int {
+    var index = start + 1
+    while (index < text.length && (text[index].isLetterOrDigit() || text[index] in "._:")) index++
+    return if (index < text.length && text[index] == '(') skipParens(text, index) else index
+}
+
+private fun skipParens(text: String, openIndex: Int): Int {
+    var index = openIndex + 1
+    var depth = 1
+    while (index < text.length && depth > 0) {
+        val ch = text[index]
+        val next =
+            when {
+                ch == '(' || ch == ')' -> {
+                    depth += if (ch == '(') 1 else -1
+                    index + 1
+                }
+
+                else -> skipNonCode(text, index) ?: (index + 1)
+            }
+        if (next < 0) return -1
+        index = next
+    }
+    return if (depth == 0) index else -1
+}
 
 private fun skipQuoted(text: String, start: Int, quote: Char): Int {
     var index = start + 1
