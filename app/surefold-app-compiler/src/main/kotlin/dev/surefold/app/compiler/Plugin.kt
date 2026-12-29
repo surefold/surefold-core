@@ -16,6 +16,12 @@ internal val VERBOSE = CompilerConfigurationKey.create<Boolean>("say which appli
 
 internal val TEST = CompilerConfigurationKey.create<Boolean>("this compilation is tests")
 
+internal val GRAPH_STORE_DIR = CompilerConfigurationKey.create<String>("directory for graph fact store")
+
+internal val GRAPH_ATTEMPT_ID = CompilerConfigurationKey.create<String>("attempt id for staged graph facts")
+
+internal val GRAPH_INPUT_FINGERPRINT = CompilerConfigurationKey.create<String>("fingerprint of compilation inputs")
+
 /**
  * The one option, which exists so that a build can prove the plugin is loaded at all.
  *
@@ -41,12 +47,33 @@ class SurefoldCommandLineProcessor : CommandLineProcessor {
                 description = "Whether this compilation is tests, where a different set of hand-rolled code is named.",
                 required = false,
             ),
+            CliOption(
+                optionName = "graphStoreDir",
+                valueDescription = "path",
+                description = "Directory holding staged and committed application graph facts (spec 0325).",
+                required = false,
+            ),
+            CliOption(
+                optionName = "graphAttemptId",
+                valueDescription = "id",
+                description = "Unique identifier for this compilation's staged graph facts (spec 0325).",
+                required = false,
+            ),
+            CliOption(
+                optionName = "graphInputFingerprint",
+                valueDescription = "sha256",
+                description = "Digest of compilation inputs invalidating stale graph facts (spec 0325).",
+                required = false,
+            ),
         )
 
     override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
         when (option.optionName) {
             "verbose" -> configuration.put(VERBOSE, value.toBoolean())
             "test" -> configuration.put(TEST, value.toBoolean())
+            "graphStoreDir" -> configuration.put(GRAPH_STORE_DIR, value)
+            "graphAttemptId" -> configuration.put(GRAPH_ATTEMPT_ID, value)
+            "graphInputFingerprint" -> configuration.put(GRAPH_INPUT_FINGERPRINT, value)
             else -> error("unknown option ${option.optionName}")
         }
     }
@@ -66,10 +93,20 @@ class SurefoldCompilerPluginRegistrar : CompilerPluginRegistrar() {
     override val supportsK2: Boolean = true
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+        val storeDir = configuration[GRAPH_STORE_DIR]
+        val attemptId = configuration[GRAPH_ATTEMPT_ID]
+        val fingerprint = configuration[GRAPH_INPUT_FINGERPRINT]
+        val graphStore =
+            if (storeDir != null && attemptId != null && fingerprint != null) {
+                GraphStoreConfig(java.nio.file.Path.of(storeDir), attemptId, fingerprint)
+            } else {
+                null
+            }
         FirExtensionRegistrarAdapter.registerExtension(
             SurefoldFirExtensionRegistrar(
                 verbose = configuration[VERBOSE] ?: false,
                 test = configuration[TEST] ?: false,
+                graphStore = graphStore,
             ),
         )
     }

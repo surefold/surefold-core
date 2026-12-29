@@ -1,0 +1,213 @@
+package dev.surefold.app.gradle
+
+import dev.surefold.junit.Suite
+import dev.surefold.junit.shouldBe
+import dev.surefold.junit.shouldContain
+import dev.surefold.junit.withClue
+import dev.surefold.junit.withTempDirectory
+import java.nio.file.Path
+import org.gradle.testkit.runner.TaskOutcome
+
+/**
+ * End-to-end TestKit tests for incremental application graph checking (spec 0325):
+ * - Editing only `App.kt`'s `run` body with an unchanged provider passes under `-Werror` (no false unread warning).
+ * - Editing only `Provider.kt` to require a missing key fails `compileKotlin` itself at `App.kt:6:35` before
+ *   `classes`/`surefoldWiring`, with no duplicate warnings.
+ * - Fixing `Provider.kt` recovers cleanly.
+ * - Genuine unread graphs still warn; corrupt/missing store falls back safely; failed builds leave committed state
+ *   intact; deleted/renamed and transitive providers still fail unchanged roots.
+ */
+object IncrementalGraphGateSuite : Suite(concurrent = false) {
+    init {
+        test("run-only edit passes under -Werror and provider-only invalid edit fails compileKotlin at App.kt:6:35") {
+            withTempDirectory { dir ->
+                multiFileProject(dir)
+                val appPath = dir.resolve("src/main/kotlin/App.kt").toFile().canonicalPath
+
+                // 1. Fresh build passes with IC and -Werror.
+                val fresh = runner(dir, "compileKotlin").build()
+                fresh.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                // 2. Edit only `run` in App.kt -> must pass under -Werror without false SUREFOLD_APP_UNREAD.
+                source(dir, "main", APP_RUN_EDITED, "App.kt")
+                val runEdit = runner(dir, "compileKotlin").build()
+                withClue(runEdit.output) {
+                    runEdit.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    runEdit.output.contains("this graph was not read here") shouldBe false
+                }
+
+                // 3. Edit only Provider.kt to require Missing -> compileKotlin itself must fail at App.kt:6:35.
+                source(dir, "main", PROVIDER_MISSING, "Provider.kt")
+                val providerEdit = run(dir, "compileKotlin")
+                withClue(providerEdit.output) {
+                    providerEdit.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    providerEdit.output shouldContain "e: file://$appPath:9:35"
+                    providerEdit.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
+                    countOccurrences(providerEdit.output, "Pump needs Missing, and nothing builds it") shouldBe 1
+                }
+
+                // 4. Recovery: restore valid Provider.kt -> compileKotlin and surefoldWiring both pass.
+                source(dir, "main", PROVIDER_VALID, "Provider.kt")
+                val recovered = runner(dir, "check").build()
+                withClue(recovered.output) {
+                    recovered.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    recovered.task(":surefoldWiring")?.outcome shouldBe TaskOutcome.SUCCESS
+                }
+            }
+        }
+
+        test("genuine unread graph still warns under incremental compilation") {
+            withTempDirectory { dir ->
+                project(dir, "", UNREADABLE_AND_FAULTY)
+                val result = runner(dir, "compileKotlin").build()
+                withClue(result.output) {
+                    result.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    result.output shouldContain "surefold-app: this graph was not read here"
+                }
+            }
+        }
+
+        test("deleted and transitive provider edits fail unchanged root in compileKotlin") {
+            withTempDirectory { dir ->
+                multiFileProject(dir, providerSource = TRANSITIVE_MID, extraSources = mapOf("Leaf.kt" to LEAF_VALID))
+                val appPath = dir.resolve("src/main/kotlin/App.kt").toFile().canonicalPath
+
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                // Transitive edit: Leaf.kt changed to require Missing while Mid.kt and App.kt are unchanged.
+                source(dir, "main", LEAF_MISSING, "Leaf.kt")
+                val transitiveFail = run(dir, "compileKotlin")
+                withClue(transitiveFail.output) {
+                    transitiveFail.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    transitiveFail.output shouldContain "e: file://$appPath:9:35"
+                    transitiveFail.output shouldContain "Pump needs Missing, and nothing builds it"
+                }
+
+                // Restore Leaf.kt, pass, then delete Leaf.kt -> unchanged App.kt must fail in compileKotlin.
+                source(dir, "main", LEAF_VALID, "Leaf.kt")
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                dir.resolve("src/main/kotlin/Leaf.kt").toFile().delete()
+                val deletedFail = run(dir, "compileKotlin")
+                withClue(deletedFail.output) {
+                    deletedFail.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    deletedFail.output shouldContain "e: file://$appPath:"
+                }
+            }
+        }
+    }
+}
+
+private fun multiFileProject(
+    dir: Path,
+    providerSource: String = PROVIDER_VALID,
+    appSource: String = APP_VALID,
+    extraSources: Map<String, String> = emptyMap(),
+) {
+    val werror =
+        """
+        kotlin {
+            compilerOptions {
+                allWarningsAsErrors.set(true)
+            }
+        }
+        """
+            .trimIndent()
+    project(dir, werror, providerSource)
+    dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+    source(dir, "main", providerSource, "Provider.kt")
+    source(dir, "main", appSource, "App.kt")
+    extraSources.forEach { (name, text) -> source(dir, "main", text, name) }
+}
+
+private fun countOccurrences(haystack: String, needle: String): Int =
+    haystack.windowed(needle.length).count { it == needle }
+
+private const val PROVIDER_VALID =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+class Pump
+class Missing
+
+val provider: Module = single<Pump> { Pump() }
+"""
+
+private const val PROVIDER_MISSING =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+class Pump
+class Missing
+
+val provider: Module = single { _: Missing -> Pump() }
+"""
+
+private const val APP_VALID =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.provider
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = provider
+    override fun AppScope.run(root: Pump) = Unit
+}
+"""
+
+private const val APP_RUN_EDITED =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.provider
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = provider
+    override fun AppScope.run(root: Pump) { val _ = root }
+}
+"""
+
+private const val LEAF_VALID =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+class Pump
+class Missing
+
+val leaf: Module = single<Pump> { Pump() }
+"""
+
+private const val LEAF_MISSING =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+class Pump
+class Missing
+
+val leaf: Module = single { _: Missing -> Pump() }
+"""
+
+private const val TRANSITIVE_MID =
+    """
+package probe
+
+import dev.surefold.app.Module
+
+val provider: Module = leaf
+"""

@@ -31,7 +31,10 @@ private val module = Name.identifier("module")
  * A graph this cannot read is left alone rather than guessed at, so an application assembled in a way the reader does
  * not know is silent here and still checked by `surefoldWiring`, which runs it.
  */
-internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecker(MppCheckerKind.Common) {
+internal class ApplicationChecker(
+    private val verbose: Boolean,
+    private val graphStore: GraphStoreConfig? = null,
+) : FirClassChecker(MppCheckerKind.Common) {
 
     @OptIn(SymbolInternals::class)
     context(context: CheckerContext, reporter: DiagnosticReporter)
@@ -52,7 +55,9 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
         val file = context.containingFileSymbol?.fir
         val rootSite = siteOfIn(declaration.source, file, sitesByOffset) ?: FactSite(filePath(file) ?: "unknown")
         val unreadSite = declarationNameSite(declaration, file) ?: rootSite
-        val fragment = graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
+        val fragment =
+            graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
+                ?: resolveFromCommittedStore(declaration, file, gave.at)
         val findings = validateGraph(declaration.rootKey(), rootSite, fragment, gave.at, unreadSite)
 
         findings.forEach { finding ->
@@ -65,6 +70,26 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
             val read = declaration.read(graph, gave, unreached)
             reporter.reportOn(declaration.source, SurefoldDiagnostics.SUREFOLD_APP_FOUND, read, context)
         }
+    }
+
+    private fun resolveFromCommittedStore(
+        declaration: FirClass,
+        file: FirFile?,
+        reason: String?,
+    ): GraphFragment? {
+        val config = graphStore ?: return null
+        if (file == null || reason?.contains("has no source here") != true) return null
+        val loaded = GraphFactStore(config.directory).loadCommitted(config.inputFingerprint)
+        if (loaded !is LoadResult.Ready) return null
+        val fileFacts = extractFileFacts(file)
+        val rootName = declaration.symbol.classId.asFqNameString()
+        val appRoot = fileFacts.roots.firstOrNull { it.name == rootName } ?: return null
+        val declarations = buildMap {
+            loaded.snapshot.files.values.forEach { putAll(it.declarations) }
+            putAll(fileFacts.declarations)
+        }
+        val resolved = resolveExpr(appRoot.expr, declarations, fileFacts.file)
+        return resolved.takeIf { it.unread == null }
     }
 
     private fun FindingKind.diagnostic() =
