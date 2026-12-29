@@ -140,60 +140,35 @@ internal class Graph(
             if (alternatives.isEmpty()) emptySet() else setOf(key),
         )
 
+    /** Convert this FIR-backed graph into a serializable [GraphFragment] using [siteOf]. */
+    fun toFragment(siteOf: (KtSourceElement?) -> FactSite?): GraphFragment =
+        GraphFragment(
+            provides = provides.mapValues { (_, site) -> siteOf(site) },
+            needs = needs.map { FactNeed(it.key, it.by, siteOf(it.at)) },
+            shadows = shadows.map { FactShadow(it.key, siteOf(it.shadowed), siteOf(it.wins)) },
+            alternatives = alternatives,
+        )
+
     /** What nothing here builds. A key is missing only where every branch of a choice misses it. */
     fun missing(): List<Need> = needs.filterNot { it.key in provides || it.key in RUNTIME_PROVIDED }
 
     /**
      * The nodes [root] does not reach, each the top of what it took with it.
      *
-     * `Findings.forgotten` names the same set for the same graph at runtime, subtree tops included: a module left out
-     * takes everything under it, and naming all of them is one edit reported as nine.
+     * Delegates to [GraphFragment.unreached] so direct FIR reads and merged fragments share one implementation.
      */
-    fun unreached(root: String): List<String> {
-        val edges = needs.groupBy({ it.by }, { it.key })
-        val lost = provides.keys - reached(edges, setOf(root), setOf(root))
-        return lost.filterNot { key -> lost.any { it != key && key in edges[it].orEmpty() } }.sorted()
-    }
+    fun unreached(root: String): List<String> = toFragment { null }.unreached(root)
 
     /**
      * One ring among the keys this builds, or null where there is none to be sure of.
      *
-     * Kahn's algorithm, as `Plan.kt` runs it, over the same edges and taking the same first key: a ring reported here
-     * and a ring reported there are the same list in the same order. A ring through a key a choice merged is one the
-     * union may have closed itself, and is not reported.
+     * Delegates to [GraphFragment.cycle] so direct FIR reads and merged fragments share one implementation.
      */
-    fun cycle(): List<String>? {
-        val edges = needs.groupBy({ it.by }, { it.key })
-        val stalled = stalled(provides.keys.associateWith { edges[it].orEmpty().toSet() - RUNTIME_PROVIDED })
-        val ring = stalled?.let { walk(it, it.keys.sorted().first(), emptyList()) } ?: return null
-        return if (ring.any { it in alternatives }) null else ring
-    }
+    fun cycle(): List<String>? = toFragment { null }.cycle()
 
     internal companion object {
         val nothing = Graph(emptyMap(), emptyList())
     }
-}
-
-/** What is left when nothing is ready, which is what holds the ring, or null where nothing is. */
-private tailrec fun stalled(remaining: Map<String, Set<String>>): Map<String, Set<String>>? {
-    val ready = remaining.filterValues { it.isEmpty() }.keys
-    return when {
-        remaining.isEmpty() -> null
-        ready.isEmpty() -> remaining
-        else -> stalled((remaining - ready).mapValues { (_, needs) -> needs - ready })
-    }
-}
-
-/** Every key left needs another that is also left, so following one far enough repeats. */
-private tailrec fun walk(edges: Map<String, Set<String>>, at: String, seen: List<String>): List<String> =
-    when (at) {
-        in seen -> seen.dropWhile { it != at } + at
-        else -> walk(edges, edges.getValue(at).sorted().first(), seen + at)
-    }
-
-private tailrec fun reached(edges: Map<String, List<String>>, found: Set<String>, frontier: Set<String>): Set<String> {
-    val next = frontier.flatMap { edges[it].orEmpty() }.toSet() - found
-    return if (next.isEmpty()) found else reached(edges, found + next, next)
 }
 
 /**
@@ -398,9 +373,7 @@ private val SOURCES =
         extension("typesafe", "configFromFile"),
     )
 
-/** What a started graph hands its nodes without any module providing it; `surefold-app` says the same. */
-private val RUNTIME_PROVIDED = setOf("$APP.HealthRegistry")
-
+/** The `SurefoldApp` health registry key is defined once in [GraphFacts.kt]. */
 private const val ACTOR_REF = "org.apache.pekko.actor.typed.ActorRef"
 private const val ACTOR_SYSTEM = "org.apache.pekko.actor.ActorSystem"
 private const val SUREFOLD_ACTOR_REF = "dev.surefold.actor.ActorRef"
