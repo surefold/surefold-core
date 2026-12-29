@@ -8,7 +8,9 @@ import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirClassChecker
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirClass
+import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirProperty
+import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
 import org.jetbrains.kotlin.fir.types.classId
@@ -16,6 +18,7 @@ import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.text
 
 /** The class every application extends, which is how one is recognised without an annotation. */
 private val surefoldApp = ClassId(FqName("dev.surefold.app"), Name.identifier("SurefoldApp"))
@@ -30,6 +33,7 @@ private val module = Name.identifier("module")
  */
 internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecker(MppCheckerKind.Common) {
 
+    @OptIn(SymbolInternals::class)
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(declaration: FirClass) {
         if (!declaration.isApplication()) return
@@ -45,13 +49,15 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
         val gave = Gave()
         val graph = declaration.graph(gave)
         val sitesByOffset = mutableMapOf<Int, KtSourceElement>()
-        val rootSite = siteOf(declaration.source, sitesByOffset) ?: FactSite(fileName() ?: "unknown")
-        val fragment = graph?.toFragment { siteOf(it, sitesByOffset) }
-        val findings = validateGraph(declaration.root(), rootSite, fragment, gave.at)
+        val file = context.containingFileSymbol?.fir
+        val rootSite = siteOfIn(declaration.source, file, sitesByOffset) ?: FactSite(filePath(file) ?: "unknown")
+        val unreadSite = declarationNameSite(declaration, file) ?: rootSite
+        val fragment = graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
+        val findings = validateGraph(declaration.rootKey(), rootSite, fragment, gave.at, unreadSite)
 
         findings.forEach { finding ->
             val at = finding.at.startOffset?.let { sitesByOffset[it] } ?: declaration.source
-            reporter.reportOn(at, finding.kind.diagnostic(), finding.message, context)
+            reporter.reportOn(at, finding.kind.diagnostic(), finding.detail, context)
         }
 
         if (verbose) {
@@ -70,45 +76,9 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
             FindingKind.UNREACHABLE -> SurefoldDiagnostics.SUREFOLD_APP_UNREACHABLE
         }
 
-    @OptIn(SymbolInternals::class)
-    context(context: CheckerContext)
-    private fun fileName(): String? = context.containingFileSymbol?.fir?.sourceFile?.name?.substringAfterLast('/')
-
-    @OptIn(SymbolInternals::class)
-    context(context: CheckerContext)
-    private fun siteOf(source: KtSourceElement?, sitesByOffset: MutableMap<Int, KtSourceElement>): FactSite? {
-        if (source == null) return null
-        val offset = source.startOffset
-        sitesByOffset.putIfAbsent(offset, source)
-        val file = context.containingFileSymbol?.fir
-        val name = file?.sourceFile?.name?.substringAfterLast('/') ?: return FactSite("unknown", startOffset = offset)
-        val line = file.sourceFileLinesMapping?.getLineByOffset(offset)?.plus(1)
-        return FactSite(file = name, line = line, startOffset = offset)
-    }
-
-    /**
-     * What the root reaches nothing of, or nothing at all where the root is not a key this builds.
-     *
-     * A root the graph does not provide would leave every node unreached, which is the one wrong answer this must never
-     * give: `surefoldWiring` fails that build on the root itself.
-     */
+    /** What the root reaches nothing of, or nothing at all where the root is not a key this builds. */
     private fun Graph.unreachedFrom(declaration: FirClass): List<String> =
-        declaration.root()?.takeIf { it in provides }?.let { unreached(it) }.orEmpty()
-
-    /**
-     * The root, read off the type argument the subclass wrote.
-     *
-     * The same place `SurefoldApp.root` reads it from — a type argument on a subclass declaration is kept, where one at
-     * a use site is erased.
-     */
-    private fun FirClass.root(): String? =
-        superTypeRefs
-            .firstOrNull { it.coneType.classId == surefoldApp }
-            ?.coneType
-            ?.typeArguments
-            ?.firstOrNull()
-            ?.let { (it as? ConeKotlinTypeProjection)?.type }
-            ?.let(::keyOf)
+        declaration.rootKey()?.takeIf { it in provides }?.let { unreached(it) }.orEmpty()
 
     private fun FirClass.read(graph: Graph?, gave: Gave, unreached: List<String>): String =
         when (graph) {
@@ -136,4 +106,82 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
             ?.let { read(it, gave, Here.of(context.session, context.containingFileSymbol?.fir)) }
 
     private fun FirClass.name(): String = symbol.classId.asFqNameString()
+}
+
+/**
+ * The root, read off the type argument the subclass wrote.
+ *
+ * The same place `SurefoldApp.root` reads it from — a type argument on a subclass declaration is kept, where one at a
+ * use site is erased.
+ */
+internal fun FirClass.rootKey(): String? =
+    superTypeRefs
+        .firstOrNull { it.coneType.classId == surefoldApp }
+        ?.coneType
+        ?.typeArguments
+        ?.firstOrNull()
+        ?.let { (it as? ConeKotlinTypeProjection)?.type }
+        ?.let(::keyOf)
+
+/** The full file path reported by the compiler, falling back to file name when no path is attached. */
+internal fun filePath(file: FirFile?): String? = file?.sourceFile?.path ?: file?.sourceFile?.name
+
+/**
+ * Maps a [KtSourceElement] in [file] to a [FactSite] preserving full path, 1-based line and column, and raw
+ * [KtSourceElement.startOffset] for in-compiler diagnostic reporting.
+ */
+internal fun siteOfIn(
+    source: KtSourceElement?,
+    file: FirFile?,
+    sitesByOffset: MutableMap<Int, KtSourceElement>,
+): FactSite? {
+    if (source == null) return null
+    val offset = source.startOffset
+    sitesByOffset.putIfAbsent(offset, source)
+    val path = filePath(file) ?: return FactSite("unknown", startOffset = offset)
+    val lineAndColumn = file?.sourceFileLinesMapping?.getLineAndColumnByOffset(offset)
+    val line = lineAndColumn?.first?.plus(1)
+    val column = lineAndColumn?.second?.plus(1)
+    return FactSite(file = path, line = line, column = column, startOffset = offset)
+}
+
+/**
+ * Matches [SourceElementPositioningStrategies.DECLARATION_NAME] on a [FirClass] declaration so `UNREAD` findings carry
+ * the same `file:line:column` as `kotlinc`'s rendered diagnostic.
+ */
+internal fun declarationNameSite(declaration: FirClass, file: FirFile?): FactSite? {
+    val source = declaration.source ?: return null
+    val path = filePath(file) ?: return null
+    if (declaration !is FirRegularClass) return null
+    val relative = declarationNameOffset(source.text.toString()) ?: return null
+    val offset = source.startOffset + relative
+    val lineAndColumn = file?.sourceFileLinesMapping?.getLineAndColumnByOffset(offset)
+    val line = lineAndColumn?.first?.plus(1)
+    val column = lineAndColumn?.second?.plus(1)
+    return FactSite(file = path, line = line, column = column, startOffset = offset)
+}
+
+private fun declarationNameOffset(text: String): Int? {
+    val keyword = Regex("""\b(class|object|interface)\b""")
+    var index = 0
+    while (index < text.length) {
+        when {
+            text.startsWith("/*", index) -> {
+                val end = text.indexOf("*/", index + 2)
+                index = if (end >= 0) end + 2 else return null
+            }
+
+            text.startsWith("//", index) -> {
+                val end = text.indexOf('\n', index + 2)
+                index = if (end >= 0) end + 1 else return null
+            }
+
+            else -> {
+                val match = keyword.matchAt(text, index)
+                if (match != null) return match.range.first
+                index++
+            }
+        }
+    }
+    return null
 }

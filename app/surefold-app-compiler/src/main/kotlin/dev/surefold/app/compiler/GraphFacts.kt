@@ -1,5 +1,12 @@
 package dev.surefold.app.compiler
 
+/** Shared message prefix for every `surefold-app` diagnostic (spec 0325). */
+internal const val SUREFOLD_APP_PREFIX = "surefold-app: "
+
+/** Shared message prefix for unread application graphs (spec 0325). */
+internal const val SUREFOLD_APP_UNREAD_PREFIX =
+    "surefold-app: this graph was not read here, and is checked by surefoldWiring alone: "
+
 /** The kind of finding reported for an application graph (spec 0325). */
 internal enum class FindingKind {
     UNREAD,
@@ -14,6 +21,24 @@ internal enum class FindingSeverity {
     WARNING,
     ERROR,
 }
+
+/** Single shared severity table for both [validateGraph] and [SurefoldDiagnostics]. */
+internal fun FindingKind.severity(): FindingSeverity =
+    when (this) {
+        FindingKind.MISSING,
+        FindingKind.CYCLE -> FindingSeverity.ERROR
+
+        FindingKind.UNREAD,
+        FindingKind.DUPLICATE,
+        FindingKind.UNREACHABLE -> FindingSeverity.WARNING
+    }
+
+/** Single shared renderer matching [SurefoldDiagnostics]'s rendered diagnostic text verbatim. */
+internal fun renderedMessage(kind: FindingKind, detail: String): String =
+    when (kind) {
+        FindingKind.UNREAD -> "$SUREFOLD_APP_UNREAD_PREFIX$detail"
+        else -> "$SUREFOLD_APP_PREFIX$detail"
+    }
 
 /**
  * A source coordinate within one file (1-based line and column when known).
@@ -40,13 +65,28 @@ internal data class FactShadow(val key: String, val shadowed: FactSite? = null, 
 /**
  * A finding produced by [validateGraph], independent of whether the graph came from direct FIR traversal or merged
  * per-file fragments.
+ *
+ * [detail] is the raw `{0}` argument handed to `reporter.reportOn`; [message] is the exact rendered text emitted by
+ * `kotlinc` via [renderedMessage].
  */
 internal data class GraphFinding(
     val kind: FindingKind,
     val severity: FindingSeverity,
+    val detail: String,
     val message: String,
     val at: FactSite,
-)
+) {
+    companion object {
+        fun of(kind: FindingKind, detail: String, at: FactSite): GraphFinding =
+            GraphFinding(
+                kind = kind,
+                severity = kind.severity(),
+                detail = detail,
+                message = renderedMessage(kind, detail),
+                at = at,
+            )
+    }
+}
 
 /**
  * Serializable graph facts for one expression, declaration, or merged application.
@@ -135,10 +175,11 @@ internal fun validateGraph(
     rootSite: FactSite,
     fragment: GraphFragment?,
     unreadReason: String? = null,
+    unreadSite: FactSite = rootSite,
 ): List<GraphFinding> {
     if (fragment == null || fragment.unread != null) {
         val why = fragment?.unread ?: unreadReason ?: "a shape it does not know"
-        return listOf(GraphFinding(FindingKind.UNREAD, FindingSeverity.WARNING, why, rootSite))
+        return listOf(GraphFinding.of(FindingKind.UNREAD, why, unreadSite))
     }
 
     val missing = fragment.missing()
@@ -153,20 +194,20 @@ internal fun validateGraph(
 }
 
 private fun missingFindings(missing: List<FactNeed>, rootSite: FactSite): List<GraphFinding> = missing.map { need ->
-    val message = "${labelOf(need.by)} needs ${labelOf(need.key)}, and nothing builds it"
-    GraphFinding(FindingKind.MISSING, FindingSeverity.ERROR, message, need.at ?: rootSite)
+    val detail = "${labelOf(need.by)} needs ${labelOf(need.key)}, and nothing builds it"
+    GraphFinding.of(FindingKind.MISSING, detail, need.at ?: rootSite)
 }
 
 private fun shadowFindings(shadows: List<FactShadow>, rootSite: FactSite): List<GraphFinding> = shadows.map { shadow ->
-    val message =
+    val detail =
         "${labelOf(shadow.key)} is provided twice; this one wins over ${shadow.shadowed?.shortly() ?: "another"}"
-    GraphFinding(FindingKind.DUPLICATE, FindingSeverity.WARNING, message, shadow.wins ?: rootSite)
+    GraphFinding.of(FindingKind.DUPLICATE, detail, shadow.wins ?: rootSite)
 }
 
 private fun cycleFinding(fragment: GraphFragment, rootSite: FactSite): GraphFinding? =
     fragment.cycle()?.let { ring ->
-        val message = "cycle ${ring.joinToString(" -> ", transform = ::labelOf)}"
-        GraphFinding(FindingKind.CYCLE, FindingSeverity.ERROR, message, fragment.provides[ring.first()] ?: rootSite)
+        val detail = "cycle ${ring.joinToString(" -> ", transform = ::labelOf)}"
+        GraphFinding.of(FindingKind.CYCLE, detail, fragment.provides[ring.first()] ?: rootSite)
     }
 
 private fun unreachableFindings(fragment: GraphFragment, root: String?, rootSite: FactSite): List<GraphFinding> =
@@ -176,8 +217,8 @@ private fun unreachableFindings(fragment: GraphFragment, root: String?, rootSite
         ?.let { fragment.unreached(it) }
         .orEmpty()
         .map { key ->
-            val message = "nothing reaches ${labelOf(key)}, and it is built on every start"
-            GraphFinding(FindingKind.UNREACHABLE, FindingSeverity.WARNING, message, fragment.provides[key] ?: rootSite)
+            val detail = "nothing reaches ${labelOf(key)}, and it is built on every start"
+            GraphFinding.of(FindingKind.UNREACHABLE, detail, fragment.provides[key] ?: rootSite)
         }
 
 private tailrec fun stalled(remaining: Map<String, Set<String>>): Map<String, Set<String>>? {
