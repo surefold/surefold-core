@@ -237,6 +237,45 @@ object IncrementalGraphGateSuite : Suite(concurrent = false) {
                 }
             }
         }
+
+        test("indirect local deferral removing MissingProvider still fails compileKotlin matching clean") {
+            withTempDirectory { dir ->
+                multiFileProject(
+                    dir,
+                    providerSource = PROVIDER_MISSING,
+                    appSource = APP_LOCAL_WITH_MISSING,
+                    extraSources = mapOf("MissingProvider.kt" to MISSING_PROVIDER_FILE),
+                )
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", APP_LOCAL_WITHOUT_MISSING, "App.kt")
+                val ic = run(dir, "compileKotlin")
+                val clean = run(dir, "clean", "compileKotlin")
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    surefoldLines(ic.output, dir) shouldBe surefoldLines(clean.output, dir)
+                }
+            }
+        }
+
+        test("custom probe.Suppress does not hide SUREFOLD_APP_MISSING error") {
+            withTempDirectory { dir ->
+                multiFileProject(
+                    dir,
+                    providerSource = PROVIDER_VALID_WITH_CUSTOM_SUPPRESS,
+                    appSource = APP_CUSTOM_SUPPRESS,
+                )
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", PROVIDER_MISSING_WITH_CUSTOM_SUPPRESS, "Provider.kt")
+                val ic = run(dir, "compileKotlin")
+                val clean = run(dir, "clean", "compileKotlin")
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    surefoldLines(ic.output, dir) shouldBe surefoldLines(clean.output, dir)
+                }
+            }
+        }
     }
 }
 
@@ -457,6 +496,83 @@ import probe.secondPump
 @Suppress("SUREFOLD_APP_DUPLICATE", "SUREFOLD_APP_UNREACHABLE")
 object Main : SurefoldApp<Pump>() {
     override val module: Module = firstPump + secondPump
+    override fun AppScope.run(root: Pump) = Unit
+}
+"""
+
+private const val APP_LOCAL_WITH_MISSING =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.missingProvider
+import probe.provider
+
+private val local: Module = provider + missingProvider
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = local
+    override fun AppScope.run(root: Pump) = Unit
+}
+"""
+
+private const val APP_LOCAL_WITHOUT_MISSING =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.provider
+
+private val local: Module = provider
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = local
+    override fun AppScope.run(root: Pump) = Unit
+}
+"""
+
+private const val PROVIDER_VALID_WITH_CUSTOM_SUPPRESS =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+annotation class Suppress(vararg val names: String)
+class Pump
+class Missing
+
+val provider: Module = single<Pump> { Pump() }
+"""
+
+private const val PROVIDER_MISSING_WITH_CUSTOM_SUPPRESS =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+annotation class Suppress(vararg val names: String)
+class Pump
+class Missing
+
+val provider: Module = single { _: Missing -> Pump() }
+"""
+
+private const val APP_CUSTOM_SUPPRESS =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.Suppress
+import probe.provider
+
+@Suppress("SUREFOLD_APP_MISSING")
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = provider
     override fun AppScope.run(root: Pump) = Unit
 }
 """

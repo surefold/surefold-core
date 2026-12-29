@@ -97,7 +97,42 @@ internal class ApplicationChecker(
             loaded.snapshot.files.values.forEach { putAll(it.declarations) }
             putAll(fileFacts.declarations)
         }
-        return resolveExpr(appRoot.expr, declarations, fileFacts.file).unread == null
+        if (resolveExpr(appRoot.expr, declarations, fileFacts.file).unread != null) return false
+        // Record this exact deferral so GraphGateMain authoritatively validates this root without guessing.
+        recordDeferredRoot(config, rootName)
+        return true
+    }
+
+    private fun recordDeferredRoot(config: GraphStoreConfig, rootName: String) {
+        val attemptId =
+            if (config.attemptId != "@file") {
+                config.attemptId
+            } else {
+                val attemptFile = config.directory.resolve("attempt.id")
+                if (java.nio.file.Files.exists(attemptFile)) {
+                    java.nio.file.Files.readString(attemptFile).trim()
+                } else {
+                    "default"
+                }
+            }
+        val staging = GraphFactStore(config.directory).stagingFileFor(attemptId)
+        val deferredFile = staging.resolveSibling("${staging.fileName}.deferred")
+        java.nio.file.Files.createDirectories(deferredFile.parent)
+        synchronized(DEFERRED_LOCK) {
+            val existing =
+                if (java.nio.file.Files.exists(deferredFile)) {
+                    java.nio.file.Files.readAllLines(deferredFile).filter { it.isNotBlank() }.toMutableSet()
+                } else {
+                    mutableSetOf()
+                }
+            if (existing.add(rootName)) {
+                java.nio.file.Files.writeString(deferredFile, existing.sorted().joinToString("\n"))
+            }
+        }
+    }
+
+    private companion object {
+        val DEFERRED_LOCK = Any()
     }
 
     private fun FindingKind.diagnostic() =

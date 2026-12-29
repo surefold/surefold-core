@@ -58,7 +58,7 @@ internal class GraphFactsRecorder(private val config: GraphStoreConfig) : FirFil
             try {
                 Files.readAllBytes(file)
             } catch (_: Exception) {
-                return emptyMap()
+                return taint(attemptId)
             }
         return when (val decoded = decodeWithAttempt(bytes)) {
             is DecodeResult.Ok ->

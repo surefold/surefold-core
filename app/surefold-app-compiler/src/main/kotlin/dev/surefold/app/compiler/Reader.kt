@@ -510,7 +510,7 @@ private fun suppressedNames(
     annotations: List<org.jetbrains.kotlin.fir.expressions.FirAnnotation>,
 ): Set<String> = buildSet {
     annotations
-        .filter { it.annotationTypeRef.coneType.classId?.shortClassName?.asString() == "Suppress" }
+        .filter { it.annotationTypeRef.coneType.classId?.asFqNameString() == "kotlin.Suppress" }
         .filterIsInstance<org.jetbrains.kotlin.fir.expressions.FirAnnotationCall>()
         .flatMap { it.argumentList.arguments }
         .forEach { extractStringLiterals(it, this) }

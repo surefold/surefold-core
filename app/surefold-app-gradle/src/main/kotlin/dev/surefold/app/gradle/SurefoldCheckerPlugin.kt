@@ -61,8 +61,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                 checkerVersion = checker("version"),
                 verbose = verbose.get(),
                 allWarningsAsErrors = effectiveWarningsAsErrors(project, kotlinCompilation),
-                compileClasspath =
-                    kotlinCompilation.compileDependencyFiles.files.sortedBy { file -> file.absolutePath },
+                // Preserve exact classpath order (order determines class resolution).
+                compileClasspath = kotlinCompilation.compileDependencyFiles.files.toList(),
             )
         }
         val epoch = project.provider {
@@ -218,18 +218,39 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         compileClasspath: List<java.io.File>,
     ): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        digest.update("v3|$checkerVersion|$verbose|$allWarningsAsErrors|".toByteArray(Charsets.UTF_8))
-        for (file in compileClasspath) {
-            digest.update(file.absolutePath.toByteArray(Charsets.UTF_8))
-            digest.update(':'.code.toByte())
-            if (file.isFile) {
-                digest.update(file.length().toString().toByteArray(Charsets.UTF_8))
-                digest.update(':'.code.toByte())
-                digest.update(file.readBytes())
-            }
-            digest.update('\n'.code.toByte())
+        digest.update("v4|$checkerVersion|$verbose|$allWarningsAsErrors|".toByteArray(Charsets.UTF_8))
+        for (entry in compileClasspath) {
+            hashClasspathEntry(digest, entry)
         }
         return HexFormat.of().formatHex(digest.digest())
+    }
+
+    private fun hashClasspathEntry(digest: MessageDigest, entry: java.io.File) {
+        digest.update(entry.absolutePath.toByteArray(Charsets.UTF_8))
+        digest.update(':'.code.toByte())
+        when {
+            entry.isFile -> {
+                digest.update(entry.length().toString().toByteArray(Charsets.UTF_8))
+                digest.update(':'.code.toByte())
+                digest.update(entry.readBytes())
+            }
+
+            entry.isDirectory -> {
+                entry
+                    .walkTopDown()
+                    .filter { child -> child.isFile }
+                    .sortedBy { child -> child.relativeTo(entry).path }
+                    .forEach { child ->
+                        digest.update(child.relativeTo(entry).path.toByteArray(Charsets.UTF_8))
+                        digest.update('='.code.toByte())
+                        digest.update(child.readBytes())
+                        digest.update(';'.code.toByte())
+                    }
+            }
+
+            else -> digest.update("absent".toByteArray(Charsets.UTF_8))
+        }
+        digest.update('\n'.code.toByte())
     }
 
     private companion object {
