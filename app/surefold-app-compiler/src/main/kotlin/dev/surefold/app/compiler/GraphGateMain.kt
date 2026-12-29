@@ -42,6 +42,7 @@ object GraphGateMain {
         projectDir: String,
         currentSourcePaths: Array<String>,
         allWarningsAsErrors: Boolean,
+        suppressWarnings: Boolean,
         restoredFromCache: Boolean,
     ): Array<String> {
         val storePath = Path.of(storeDir)
@@ -84,6 +85,7 @@ object GraphGateMain {
                     rel.file to rel
                 }
                 .filterKeys { it in currentHashes }
+        val deferredRoots = stagedSnapshot?.deferredRoots.orEmpty()
         val committed =
             when (val loaded = store.loadCommitted(inputFingerprint, restoredFromCache = restoredFromCache)) {
                 is LoadResult.Ready -> loaded.snapshot
@@ -100,7 +102,9 @@ object GraphGateMain {
                 projectRoot = projectRoot,
                 currentHashes = currentHashes,
                 stagedFiles = stagedFiles,
+                deferredRoots = deferredRoots,
                 allWarningsAsErrors = allWarningsAsErrors,
+                suppressWarnings = suppressWarnings,
             )
         }
 
@@ -114,7 +118,9 @@ object GraphGateMain {
             committed = committed,
             currentHashes = currentHashes,
             stagedFiles = stagedFiles,
+            deferredRoots = deferredRoots,
             allWarningsAsErrors = allWarningsAsErrors,
+            suppressWarnings = suppressWarnings,
         )
     }
 
@@ -128,30 +134,32 @@ object GraphGateMain {
         projectRoot: Path,
         currentHashes: Map<String, String>,
         stagedFiles: Map<String, FileGraphFacts>,
+        deferredRoots: Set<String>,
         allWarningsAsErrors: Boolean,
+        suppressWarnings: Boolean,
     ): Array<String> {
-        val stagingFile = store.stagingFileFor(attemptId)
-        val deferredFile = stagingFile.resolveSibling("${stagingFile.fileName}.deferred")
-        val deferredRoots =
-            if (Files.exists(deferredFile)) {
-                Files.readAllLines(deferredFile).filter { it.isNotBlank() }.toSet()
-            } else {
-                emptySet()
-            }
+        var fallbackDiagnostics = emptyList<String>()
         if (deferredRoots.isNotEmpty()) {
             val declarations = buildMap { stagedFiles.values.forEach { putAll(it.declarations) } }
             val roots = stagedFiles.values.flatMap { it.roots }.filter { it.name in deferredRoots }
             val (diagnostics, shouldFail) =
-                collectDiagnostics(roots, emptySet(), deferredRoots, declarations, projectRoot, allWarningsAsErrors)
+                collectDiagnostics(
+                    roots,
+                    emptySet(),
+                    deferredRoots,
+                    declarations,
+                    projectRoot,
+                    allWarningsAsErrors,
+                    suppressWarnings,
+                )
             if (shouldFail) {
-                Files.deleteIfExists(deferredFile)
                 store.abortStaging(attemptId)
                 invalidateCommitted(storePath)
                 return diagnostics.toTypedArray()
             }
+            fallbackDiagnostics = diagnostics
         }
         if (!stagedFiles.keys.containsAll(currentHashes.keys)) {
-            Files.deleteIfExists(deferredFile)
             store.abortStaging(attemptId)
             invalidateCommitted(storePath)
             return arrayOf(
@@ -161,13 +169,12 @@ object GraphGateMain {
         }
         val seed = GraphSnapshot(inputFingerprint, currentHashes, stagedFiles)
         store.stage(seed, attemptId = attemptId)
-        Files.deleteIfExists(deferredFile)
         if (!store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)) {
             invalidateCommitted(storePath)
             return arrayOf("e: surefold-app: failed to commit initial graph fact store")
         }
         Files.writeString(storePath.resolve("committed.epoch"), epoch)
-        return emptyArray()
+        return fallbackDiagnostics.toTypedArray()
     }
 
     @Suppress("LongParameterList")
@@ -181,7 +188,9 @@ object GraphGateMain {
         committed: GraphSnapshot,
         currentHashes: Map<String, String>,
         stagedFiles: Map<String, FileGraphFacts>,
+        deferredRoots: Set<String>,
         allWarningsAsErrors: Boolean,
+        suppressWarnings: Boolean,
     ): Array<String> {
         val diff = committed.diffSources(currentHashes)
         val missingStaged = (diff.edited + diff.added) - stagedFiles.keys
@@ -201,14 +210,6 @@ object GraphGateMain {
             mergedSnapshot.affectedRoots(changedFiles = diff.allChanged + stagedFiles.keys, previous = committed)
         val declarations = buildMap { mergedFiles.values.forEach { putAll(it.declarations) } }
 
-        val stagingFile = store.stagingFileFor(attemptId)
-        val deferredFile = stagingFile.resolveSibling("${stagingFile.fileName}.deferred")
-        val deferredRoots =
-            if (Files.exists(deferredFile)) {
-                Files.readAllLines(deferredFile).filter { it.isNotBlank() }.toSet()
-            } else {
-                emptySet()
-            }
         val (diagnostics, shouldFail) =
             collectDiagnostics(
                 affected,
@@ -217,16 +218,15 @@ object GraphGateMain {
                 declarations,
                 projectRoot,
                 allWarningsAsErrors,
+                suppressWarnings,
             )
 
         if (shouldFail) {
-            Files.deleteIfExists(deferredFile)
             store.abortStaging(attemptId)
             return diagnostics.toTypedArray()
         }
 
         store.stage(mergedSnapshot, attemptId = attemptId)
-        Files.deleteIfExists(deferredFile)
         if (!store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)) {
             invalidateCommitted(storePath)
             return arrayOf("e: surefold-app: failed to commit updated graph fact store")
@@ -235,6 +235,7 @@ object GraphGateMain {
         return diagnostics.toTypedArray()
     }
 
+    @Suppress("LongParameterList")
     private fun collectDiagnostics(
         affected: List<AppRoot>,
         recompiledFiles: Set<String>,
@@ -242,18 +243,20 @@ object GraphGateMain {
         declarations: Map<DeclKey, ModuleDecl>,
         projectRoot: Path,
         allWarningsAsErrors: Boolean,
+        suppressWarnings: Boolean,
     ): Pair<List<String>, Boolean> {
         val diagnostics = mutableListOf<String>()
         var shouldFail = false
         for (root in affected.filter { needsGateValidation(it, recompiledFiles, deferredRoots, declarations) }) {
-            val findings = findingsForRoot(root, declarations)
+            val findings = findingsForRoot(root, declarations, suppressWarnings)
             for (finding in findings) {
-                val prefix = if (finding.severity == FindingSeverity.ERROR) "e:" else "w:"
+                val promotedToError = finding.severity == FindingSeverity.ERROR || allWarningsAsErrors
+                val prefix = if (promotedToError) "e:" else "w:"
                 val displayPath = absolutizePath(finding.at.file, projectRoot)
                 val line = finding.at.line ?: 1
                 val col = finding.at.column ?: 1
                 diagnostics += "$prefix file://$displayPath:$line:$col ${finding.message}"
-                if (finding.severity == FindingSeverity.ERROR || allWarningsAsErrors) shouldFail = true
+                if (promotedToError) shouldFail = true
             }
         }
         return diagnostics to shouldFail
@@ -285,7 +288,11 @@ object GraphGateMain {
             }
         }
 
-    private fun findingsForRoot(root: AppRoot, declarations: Map<DeclKey, ModuleDecl>): List<GraphFinding> {
+    private fun findingsForRoot(
+        root: AppRoot,
+        declarations: Map<DeclKey, ModuleDecl>,
+        suppressWarnings: Boolean,
+    ): List<GraphFinding> {
         val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)
         val findings =
             validateGraph(
@@ -294,8 +301,11 @@ object GraphGateMain {
                     fragment = resolved,
                     unreadSite = root.unreadSite,
                 )
-                // Only warnings may be suppressed by @Suppress; compiler errors are never suppressible.
-                .filterNot { it.severity == FindingSeverity.WARNING && it.kind.diagnosticName() in root.suppressed }
+                // Only warnings may be suppressed by @Suppress or suppressWarnings; compiler errors are never hidden.
+                .filterNot {
+                    it.severity == FindingSeverity.WARNING &&
+                        (suppressWarnings || it.kind.diagnosticName() in root.suppressed)
+                }
         return filterSuppressedWarnings(findings)
     }
 

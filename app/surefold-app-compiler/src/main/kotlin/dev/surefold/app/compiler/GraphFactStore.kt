@@ -27,6 +27,7 @@ internal data class GraphSnapshot(
     val inputFingerprint: String,
     val sourceHashes: Map<String, String>,
     val files: Map<String, FileGraphFacts>,
+    val deferredRoots: Set<String> = emptySet(),
 ) {
     /** Compare committed hashes against [currentHashes] to detect edits, additions, deletions, and renames. */
     fun diffSources(currentHashes: Map<String, String>): SourceDiff {
@@ -167,10 +168,13 @@ internal class GraphFactStore(private val directory: Path) {
             abortStaging(attemptId)
             return false
         }
-        // Write deterministic committed bytes without attemptId (attempt binding remains in staging).
+        // Write deterministic committed bytes without attemptId or deferredRoots (both live in staging only).
         Files.createDirectories(committedDir)
         val committedTmp = committedDir.resolve("committed.bin.tmp")
-        Files.write(committedTmp, encodeSnapshot(decoded.decoded.snapshot, attemptId = null))
+        Files.write(
+            committedTmp,
+            encodeSnapshot(decoded.decoded.snapshot.copy(deferredRoots = emptySet()), attemptId = null),
+        )
         moveReplacing(committedTmp, committedFile)
         Files.deleteIfExists(stagingFile)
         Files.deleteIfExists(directory.resolve("${stagingFile.fileName}.tmp"))

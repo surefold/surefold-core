@@ -92,12 +92,13 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         val attemptFile = storePath.resolve("attempt.id").toFile()
         val projectDirPath = project.projectDir.canonicalPath
         val werrorProvider = project.provider { effectiveWarningsAsErrors(project, kotlinCompilation) }
+        val suppressProvider = project.provider { effectiveSuppressWarnings(project, kotlinCompilation) }
 
         project.tasks.named(kotlinCompilation.compileKotlinTaskName).configure { task ->
             // Dedicated committed/ outputs.dir pairs deterministic committed.bin with .class outputs for FROM-CACHE.
             task.outputs.dir(committedDirFile)
-            // Capture the task's effective source files (including generated/task-added sources).
-            val taskSourceFiles = task.inputs.sourceFiles
+            // Capture the task's actual Kotlin sources (includes generated/task-added, excludes non-source inputs).
+            val taskSourceFiles = kotlinTaskSources(task) ?: task.inputs.sourceFiles
 
             var currentAttempt = ""
             task.doFirst {
@@ -119,7 +120,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                     if (Files.exists(attemptPath)) Files.readString(attemptPath).trim() else ""
                 }
                 Files.deleteIfExists(attemptPath)
-                val werror = taskWarningsAsErrors(task) ?: werrorProvider.get()
+                val werror = if (taskWarningsAsErrors(task) == true) true else werrorProvider.get()
+                val suppress = if (taskSuppressWarnings(task) == true) true else suppressProvider.get()
                 val diagnostics =
                     invokeGate(
                         urls = urls,
@@ -130,6 +132,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                         projectDir = projectDirPath,
                         sourcePaths = sourcePaths,
                         allWarningsAsErrors = werror,
+                        suppressWarnings = suppress,
                         restoredFromCache = task.state.skipMessage == "FROM-CACHE",
                     )
                 diagnostics.forEach { line -> task.logger.error(line) }
@@ -150,6 +153,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         projectDir: String,
         sourcePaths: Array<String>,
         allWarningsAsErrors: Boolean,
+        suppressWarnings: Boolean,
         restoredFromCache: Boolean,
     ): Array<String> {
         if (urls.isEmpty()) {
@@ -171,6 +175,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                     Array<String>::class.java,
                     Boolean::class.javaPrimitiveType,
                     Boolean::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
                 )
             @Suppress("UNCHECKED_CAST")
             return method.invoke(
@@ -182,34 +187,65 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                 projectDir,
                 sourcePaths,
                 allWarningsAsErrors,
+                suppressWarnings,
                 restoredFromCache,
             ) as Array<String>
         }
     }
 
-    private fun taskWarningsAsErrors(task: Task): Boolean? =
+    private fun kotlinTaskSources(task: Task): org.gradle.api.file.FileCollection? =
         try {
-            val options = task.javaClass.getMethod("getCompilerOptions").invoke(task)
-            val prop = options.javaClass.getMethod("getAllWarningsAsErrors").invoke(options) as? Provider<*>
+            task.javaClass.getMethod("getSources").invoke(task) as? org.gradle.api.file.FileCollection
+        } catch (_: ReflectiveOperationException) {
+            null
+        }
+
+    private fun taskSuppressWarnings(task: Task): Boolean? = compilerFlag(task, "getSuppressWarnings", "-nowarn")
+
+    private fun effectiveSuppressWarnings(project: Project, kotlinCompilation: KotlinCompilation<*>): Boolean =
+        effectiveFlag(project, kotlinCompilation, "getSuppressWarnings", "-nowarn")
+
+    private fun taskWarningsAsErrors(task: Task): Boolean? = compilerFlag(task, "getAllWarningsAsErrors", "-Werror")
+
+    private fun effectiveWarningsAsErrors(project: Project, kotlinCompilation: KotlinCompilation<*>): Boolean =
+        effectiveFlag(project, kotlinCompilation, "getAllWarningsAsErrors", "-Werror")
+
+    private fun effectiveFlag(
+        project: Project,
+        kotlinCompilation: KotlinCompilation<*>,
+        getterName: String,
+        rawArg: String,
+    ): Boolean {
+        val task = project.tasks.findByName(kotlinCompilation.compileKotlinTaskName)
+        val kotlinExt = project.extensions.findByName("kotlin")
+        val taskHasRaw = task != null && hasRawArg(task, rawArg)
+        val extHasRaw = kotlinExt != null && hasRawArg(kotlinExt, rawArg)
+        if (taskHasRaw || extHasRaw) return true
+        val taskTyped = task?.let { typedFlag(it, getterName) }
+        return taskTyped ?: kotlinExt?.let { typedFlag(it, getterName) } ?: false
+    }
+
+    private fun compilerFlag(target: Any, getterName: String, rawArg: String): Boolean? =
+        if (hasRawArg(target, rawArg)) true else typedFlag(target, getterName)
+
+    private fun typedFlag(target: Any, getterName: String): Boolean? =
+        try {
+            val options = target.javaClass.getMethod("getCompilerOptions").invoke(target)
+            val prop = options.javaClass.getMethod(getterName).invoke(options) as? Provider<*>
             prop?.orNull as? Boolean
         } catch (_: ReflectiveOperationException) {
             null
         }
 
-    private fun effectiveWarningsAsErrors(project: Project, kotlinCompilation: KotlinCompilation<*>): Boolean {
-        val task = project.tasks.findByName(kotlinCompilation.compileKotlinTaskName)
-        task?.let(::taskWarningsAsErrors)?.let {
-            return it
-        }
-        val kotlinExt = project.extensions.findByName("kotlin") ?: return false
-        return try {
-            val options = kotlinExt.javaClass.getMethod("getCompilerOptions").invoke(kotlinExt)
-            val prop = options.javaClass.getMethod("getAllWarningsAsErrors").invoke(options) as? Provider<*>
-            prop?.orNull as? Boolean ?: false
+    private fun hasRawArg(target: Any, rawArg: String): Boolean =
+        try {
+            val options = target.javaClass.getMethod("getCompilerOptions").invoke(target)
+            val freeArgs =
+                (options.javaClass.getMethod("getFreeCompilerArgs").invoke(options) as? Provider<*>)?.orNull as? List<*>
+            freeArgs?.any { arg -> arg == rawArg } == true
         } catch (_: ReflectiveOperationException) {
             false
         }
-    }
 
     private fun computeInputFingerprint(
         projectDir: java.io.File,

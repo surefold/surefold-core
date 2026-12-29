@@ -17,71 +17,86 @@ internal data class GraphStoreConfig(
 )
 
 /**
- * Records per-file [FileGraphFacts] during normal Kotlin FIR analysis into the current attempt's staging file without
- * crossing file boundaries or touching `committed.bin` (spec 0325).
- *
- * Merges with any existing valid staging snapshot for the same `attemptId` so multiple FIR rounds or checker instances
- * in one compilation never overwrite earlier files.
+ * Records per-file [FileGraphFacts] and deferred root names into the current attempt's integrity-protected staging
+ * snapshot without crossing file boundaries or touching `committed.bin` (spec 0325).
  */
 internal class GraphFactsRecorder(private val config: GraphStoreConfig) : FirFileChecker(MppCheckerKind.Common) {
-    private val store = GraphFactStore(config.directory)
-
-    private fun resolveAttemptId(): String {
-        if (config.attemptId != "@file") return config.attemptId
-        val attemptFile = config.directory.resolve("attempt.id")
-        return if (Files.exists(attemptFile)) Files.readString(attemptFile).trim() else "default"
-    }
 
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(declaration: FirFile) {
-        val attemptId = resolveAttemptId()
         val facts = extractFileFacts(declaration)
-        val lock = attemptLocks.computeIfAbsent(attemptId) { Any() }
-        synchronized(lock) {
-            val existing = readExisting(attemptId)
-            val merged = existing + (facts.file to facts)
-            store.stage(
-                GraphSnapshot(
-                    inputFingerprint = config.inputFingerprint,
-                    sourceHashes = emptyMap(),
-                    files = merged,
-                ),
-                attemptId = attemptId,
-            )
+        updateAttemptStage(config) { existing ->
+            existing.copy(files = existing.files + (facts.file to facts))
         }
     }
 
-    private fun readExisting(attemptId: String): Map<String, FileGraphFacts> {
-        val file = store.stagingFileFor(attemptId)
-        if (!Files.exists(file)) return emptyMap()
-        val bytes =
-            try {
-                Files.readAllBytes(file)
-            } catch (_: Exception) {
-                return taint(attemptId)
+    internal companion object {
+        private val attemptLocks = ConcurrentHashMap<String, Any>()
+
+        fun resolveAttemptId(config: GraphStoreConfig): String {
+            if (config.attemptId != "@file") return config.attemptId
+            val attemptFile = config.directory.resolve("attempt.id")
+            return if (Files.exists(attemptFile)) Files.readString(attemptFile).trim() else "default"
+        }
+
+        fun recordDeferred(config: GraphStoreConfig, rootName: String) {
+            updateAttemptStage(config) { existing ->
+                existing.copy(deferredRoots = existing.deferredRoots + rootName)
             }
-        return when (val decoded = decodeWithAttempt(bytes)) {
-            is DecodeResult.Ok ->
-                decoded.decoded
-                    .takeIf {
-                        it.attemptId == attemptId && it.snapshot.inputFingerprint == config.inputFingerprint
-                    }
-                    ?.snapshot
-                    ?.files ?: taint(attemptId)
-
-            is DecodeResult.Bad -> taint(attemptId)
         }
-    }
 
-    private fun taint(attemptId: String): Map<String, FileGraphFacts> {
-        val staging = store.stagingFileFor(attemptId)
-        val taintFile = staging.resolveSibling("${staging.fileName}.corrupt")
-        Files.createDirectories(taintFile.parent)
-        Files.writeString(taintFile, "corrupt")
-        return emptyMap()
-    }
+        private fun updateAttemptStage(
+            config: GraphStoreConfig,
+            transform: (GraphSnapshot) -> GraphSnapshot,
+        ) {
+            val store = GraphFactStore(config.directory)
+            val attemptId = resolveAttemptId(config)
+            val lock = attemptLocks.computeIfAbsent(attemptId) { Any() }
+            synchronized(lock) {
+                val existing = readExisting(store, attemptId, config.inputFingerprint)
+                store.stage(transform(existing), attemptId = attemptId)
+            }
+        }
 
-    private companion object {
-        val attemptLocks = ConcurrentHashMap<String, Any>()
+        private fun readExisting(
+            store: GraphFactStore,
+            attemptId: String,
+            expectedFingerprint: String,
+        ): GraphSnapshot {
+            val empty = GraphSnapshot(expectedFingerprint, emptyMap(), emptyMap(), emptySet())
+            val file = store.stagingFileFor(attemptId)
+            if (!Files.exists(file)) return empty
+            val bytes =
+                try {
+                    Files.readAllBytes(file)
+                } catch (_: Exception) {
+                    taint(store, attemptId)
+                    return empty
+                }
+            return when (val decoded = decodeWithAttempt(bytes)) {
+                is DecodeResult.Ok ->
+                    decoded.decoded
+                        .takeIf {
+                            it.attemptId == attemptId && it.snapshot.inputFingerprint == expectedFingerprint
+                        }
+                        ?.snapshot
+                        ?: run {
+                            taint(store, attemptId)
+                            empty
+                        }
+
+                is DecodeResult.Bad -> {
+                    taint(store, attemptId)
+                    empty
+                }
+            }
+        }
+
+        private fun taint(store: GraphFactStore, attemptId: String) {
+            val staging = store.stagingFileFor(attemptId)
+            val taintFile = staging.resolveSibling("${staging.fileName}.corrupt")
+            Files.createDirectories(taintFile.parent)
+            Files.writeString(taintFile, "corrupt")
+        }
     }
 }

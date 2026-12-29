@@ -100,41 +100,9 @@ internal class ApplicationChecker(
         val missingId = reason.substringBefore(", which has no source here").trim()
         val missingKnown = declarations.keys.any { it.callableId == missingId }
         if (!missingKnown && resolveExpr(appRoot.expr, declarations, fileFacts.file).unread != null) return false
-        // Record this exact deferral so GraphGateMain authoritatively validates this root without guessing.
-        recordDeferredRoot(config, rootName)
+        // Record this exact deferral inside the SHA-256-protected staging snapshot (no sidecar file).
+        GraphFactsRecorder.recordDeferred(config, rootName)
         return true
-    }
-
-    private fun recordDeferredRoot(config: GraphStoreConfig, rootName: String) {
-        val attemptId =
-            if (config.attemptId != "@file") {
-                config.attemptId
-            } else {
-                val attemptFile = config.directory.resolve("attempt.id")
-                if (java.nio.file.Files.exists(attemptFile)) {
-                    java.nio.file.Files.readString(attemptFile).trim()
-                } else {
-                    "default"
-                }
-            }
-        val staging = GraphFactStore(config.directory).stagingFileFor(attemptId)
-        val deferredFile = staging.resolveSibling("${staging.fileName}.deferred")
-        java.nio.file.Files.createDirectories(deferredFile.parent)
-        synchronized(DEFERRED_LOCK) {
-            val existing =
-                if (java.nio.file.Files.exists(deferredFile)) {
-                    java.nio.file.Files.readAllLines(deferredFile).filter { it.isNotBlank() }.toMutableSet()
-                } else {
-                    mutableSetOf()
-                }
-            if (existing.add(rootName)) {
-                java.nio.file.Files.writeString(deferredFile, existing.sorted().joinToString("\n"))
-            }
-        }
-    }
-
-    private companion object {
-        val DEFERRED_LOCK = Any()
     }
 
     private fun FindingKind.diagnostic() =

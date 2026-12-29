@@ -38,6 +38,8 @@ internal fun encodeSnapshot(snapshot: GraphSnapshot, attemptId: String? = null):
         }
         out.writeInt(snapshot.files.size)
         snapshot.files.toSortedMap().forEach { (_, facts) -> writeFileFacts(out, facts) }
+        out.writeInt(snapshot.deferredRoots.size)
+        snapshot.deferredRoots.toSortedSet().forEach(out::writeUTF)
     }
     val payloadBytes = payload.toByteArray()
     val checksum = sha256Hex(payloadBytes)
@@ -99,8 +101,15 @@ private fun readPayload(payload: ByteArray): DecodedSnapshot =
             val facts = readFileFacts(input)
             files[facts.file] = facts
         }
+        val deferredRoots = LinkedHashSet<String>().apply { repeat(input.readInt()) { add(input.readUTF()) } }
         DecodedSnapshot(
-            snapshot = GraphSnapshot(inputFingerprint = fingerprint, sourceHashes = hashes, files = files),
+            snapshot =
+                GraphSnapshot(
+                    inputFingerprint = fingerprint,
+                    sourceHashes = hashes,
+                    files = files,
+                    deferredRoots = deferredRoots,
+                ),
             attemptId = attemptId,
         )
     }
