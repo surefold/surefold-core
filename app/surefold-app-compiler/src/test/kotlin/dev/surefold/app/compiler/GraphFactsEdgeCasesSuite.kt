@@ -40,6 +40,58 @@ object GraphFactsEdgeCasesSuite : Suite() {
             }
         }
 
+        test("choice keeps first unread reason across multi-statement branch in both orders and nested if") {
+            val cases =
+                listOf(
+                    Triple(
+                        "unread-then-block",
+                        CHOICE_UNREAD_THEN_BLOCK_APP,
+                        "${SUREFOLD_APP_UNREAD_PREFIX}provider/first, which is not a surefold factory",
+                    ),
+                    Triple(
+                        "block-then-unread",
+                        CHOICE_BLOCK_THEN_UNREAD_APP,
+                        "${SUREFOLD_APP_UNREAD_PREFIX}a branch of several statements",
+                    ),
+                    Triple(
+                        "nested-if-unread-then-block",
+                        CHOICE_NESTED_UNREAD_THEN_BLOCK_APP,
+                        "${SUREFOLD_APP_UNREAD_PREFIX}provider/first, which is not a surefold factory",
+                    ),
+                )
+
+            cases.forEach { (label, appSource, expectedMessage) ->
+                val fresh =
+                    compileFiles(
+                        mapOf(
+                            "app/App.kt" to appSource,
+                            "provider/Unread.kt" to CHOICE_UNREAD_PROVIDER,
+                        ),
+                    )
+                val reported = fresh.surefoldDiagnostics()
+                val expected =
+                    listOf(
+                        ExpectedDiagnostic(
+                            severity = CompilerMessageSeverity.WARNING,
+                            message = expectedMessage,
+                            fileSuffix = "app/App.kt",
+                            line = 14,
+                            column = 10,
+                        ),
+                    )
+                val merged =
+                    extractAndValidateSplit(
+                        providerFiles = mapOf("provider/Unread.kt" to CHOICE_UNREAD_PROVIDER),
+                        appSource = appSource,
+                    )
+                withClue("$label fresh=${fresh.output}\nmerged=${merged.findings.map { it.normalize() }}") {
+                    fresh.succeeded shouldBe true
+                    reported.map { it.normalize() } shouldBe expected
+                    merged.findings.map { it.normalize() } shouldBe expected
+                }
+            }
+        }
+
         test("genuine unread graph ignores ::class in annotation with space before paren") {
             val compiled =
                 compileWithPrecompiledProvider(
@@ -149,6 +201,72 @@ class Pump
 internal object Demo : SurefoldApp<Root>() {
     private val flag = true
     override val module: Module = (if (flag) first() else second()) + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val CHOICE_UNREAD_THEN_BLOCK_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.first
+import provider.second
+
+class Root
+class Pump
+
+internal object Demo : SurefoldApp<Root>() {
+    private val flag = true
+    override val module: Module = (if (flag) first() else { println("x"); second() }) + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val CHOICE_BLOCK_THEN_UNREAD_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.first
+import provider.second
+
+class Root
+class Pump
+
+internal object Demo : SurefoldApp<Root>() {
+    private val flag = true
+    override val module: Module = (if (flag) { println("x"); first() } else second()) + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val CHOICE_NESTED_UNREAD_THEN_BLOCK_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.first
+import provider.second
+
+class Root
+class Pump
+
+internal object Demo : SurefoldApp<Root>() {
+    private val flag = true
+    private val other = true
+    override val module: Module =
+        (if (flag) (if (other) first() else single<Pump> { Pump() }) else { println("x"); second() }) +
+            single { _: Pump -> Root() }
     override fun AppScope.run(root: Root) = Unit
 }
 """

@@ -520,10 +520,12 @@ private fun readExpr(
         is FirWhenExpression -> {
             val branches =
                 expression.branches.map { branch ->
-                    val result =
-                        branch.result.singleExpression()
-                            ?: return ModuleExpr.Unread("a branch of several statements", fallback)
-                    readExpr(result, file, sites)
+                    val result = branch.result.singleExpression()
+                    if (result == null) {
+                        ModuleExpr.Unread("a branch of several statements", fallback)
+                    } else {
+                        readExpr(result, file, sites)
+                    }
                 }
             ModuleExpr.Choice(branches)
         }
