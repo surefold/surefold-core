@@ -39,13 +39,15 @@ object GraphGateMain {
         attemptId: String,
         inputFingerprint: String,
         epoch: String,
+        projectDir: String,
         currentSourcePaths: Array<String>,
         allWarningsAsErrors: Boolean,
         restoredFromCache: Boolean,
     ): Array<String> {
         val storePath = Path.of(storeDir)
+        val projectRoot = Path.of(projectDir).toAbsolutePath().normalize()
         val store = GraphFactStore(storePath)
-        val currentHashes = computeHashes(currentSourcePaths)
+        val currentHashes = computeHashes(currentSourcePaths, projectRoot)
         val stagingFile = store.stagingFileFor(attemptId)
         val taintFile = stagingFile.resolveSibling("${stagingFile.fileName}.corrupt")
         if (Files.exists(taintFile)) {
@@ -71,7 +73,11 @@ object GraphGateMain {
             } else {
                 null
             }
-        val stagedFiles = stagedSnapshot?.files.orEmpty()
+        val stagedFiles =
+            stagedSnapshot?.files.orEmpty().entries.associate { (_, facts) ->
+                val rel = relativizeFileFacts(facts, projectRoot)
+                rel.file to rel
+            }
         val committed =
             when (val loaded = store.loadCommitted(inputFingerprint, restoredFromCache = restoredFromCache)) {
                 is LoadResult.Ready -> loaded.snapshot
@@ -96,6 +102,7 @@ object GraphGateMain {
             attemptId = attemptId,
             inputFingerprint = inputFingerprint,
             epoch = epoch,
+            projectRoot = projectRoot,
             committed = committed,
             currentHashes = currentHashes,
             stagedFiles = stagedFiles,
@@ -137,6 +144,7 @@ object GraphGateMain {
         attemptId: String,
         inputFingerprint: String,
         epoch: String,
+        projectRoot: Path,
         committed: GraphSnapshot,
         currentHashes: Map<String, String>,
         stagedFiles: Map<String, FileGraphFacts>,
@@ -166,7 +174,14 @@ object GraphGateMain {
                 emptySet()
             }
         val (diagnostics, shouldFail) =
-            collectDiagnostics(affected, stagedFiles.keys, deferredRoots, declarations, allWarningsAsErrors)
+            collectDiagnostics(
+                affected,
+                stagedFiles.keys,
+                deferredRoots,
+                declarations,
+                projectRoot,
+                allWarningsAsErrors,
+            )
 
         if (shouldFail) {
             Files.deleteIfExists(deferredFile)
@@ -189,6 +204,7 @@ object GraphGateMain {
         recompiledFiles: Set<String>,
         deferredRoots: Set<String>,
         declarations: Map<DeclKey, ModuleDecl>,
+        projectRoot: Path,
         allWarningsAsErrors: Boolean,
     ): Pair<List<String>, Boolean> {
         val diagnostics = mutableListOf<String>()
@@ -197,9 +213,10 @@ object GraphGateMain {
             val findings = findingsForRoot(root, declarations)
             for (finding in findings) {
                 val prefix = if (finding.severity == FindingSeverity.ERROR) "e:" else "w:"
+                val displayPath = absolutizePath(finding.at.file, projectRoot)
                 val line = finding.at.line ?: 1
                 val col = finding.at.column ?: 1
-                diagnostics += "$prefix file://${finding.at.file}:$line:$col ${finding.message}"
+                diagnostics += "$prefix file://$displayPath:$line:$col ${finding.message}"
                 if (finding.severity == FindingSeverity.ERROR || allWarningsAsErrors) shouldFail = true
             }
         }
@@ -243,6 +260,7 @@ object GraphGateMain {
         }
 
     private fun invalidateCommitted(storePath: Path) {
+        Files.deleteIfExists(storePath.resolve("committed/committed.bin"))
         Files.deleteIfExists(storePath.resolve("committed.bin"))
         Files.deleteIfExists(storePath.resolve("committed.epoch"))
     }
@@ -272,14 +290,101 @@ object GraphGateMain {
         }
     }
 
-    private fun computeHashes(paths: Array<String>): Map<String, String> = buildMap {
+    private fun computeHashes(paths: Array<String>, projectRoot: Path): Map<String, String> = buildMap {
         for (raw in paths) {
             val path = Path.of(raw)
             if (Files.isRegularFile(path)) {
-                put(raw, sha256Hex(Files.readAllBytes(path)))
+                put(relativizePath(raw, projectRoot), sha256Hex(Files.readAllBytes(path)))
             }
         }
     }
+
+    private fun relativizePath(raw: String, projectRoot: Path): String {
+        val path = Path.of(raw)
+        val normalized = if (path.isAbsolute) path.normalize() else projectRoot.resolve(path).normalize()
+        return if (normalized.startsWith(projectRoot)) {
+            projectRoot.relativize(normalized).toString().replace('\\', '/')
+        } else {
+            normalized.toString().replace('\\', '/')
+        }
+    }
+
+    private fun absolutizePath(raw: String, projectRoot: Path): String {
+        val path = Path.of(raw)
+        return if (path.isAbsolute) path.normalize().toString() else projectRoot.resolve(path).normalize().toString()
+    }
+
+    private fun relativizeFileFacts(facts: FileGraphFacts, projectRoot: Path): FileGraphFacts {
+        val relFile = relativizePath(facts.file, projectRoot)
+        val relDecls =
+            facts.declarations.entries.associate { (key, decl) ->
+                val relKey = key.copy(file = key.file?.let { relativizePath(it, projectRoot) })
+                relKey to
+                    decl.copy(
+                        key = relKey,
+                        at = decl.at.copy(file = relativizePath(decl.at.file, projectRoot)),
+                        expr = relativizeExpr(decl.expr, projectRoot),
+                    )
+            }
+        val relRoots =
+            facts.roots.map { root ->
+                root.copy(
+                    rootSite = root.rootSite.copy(file = relativizePath(root.rootSite.file, projectRoot)),
+                    unreadSite = root.unreadSite.copy(file = relativizePath(root.unreadSite.file, projectRoot)),
+                    expr = relativizeExpr(root.expr, projectRoot),
+                )
+            }
+        return FileGraphFacts(file = relFile, declarations = relDecls, roots = relRoots)
+    }
+
+    private fun relativizeExpr(expr: ModuleExpr, projectRoot: Path): ModuleExpr =
+        when (expr) {
+            is ModuleExpr.Nodes ->
+                ModuleExpr.Nodes(
+                    expr.fragment.copy(
+                        provides =
+                            expr.fragment.provides.mapValues { (_, s) -> s?.let { relativizeSite(it, projectRoot) } },
+                        needs =
+                            expr.fragment.needs.map {
+                                it.copy(at = it.at?.let { s -> relativizeSite(s, projectRoot) })
+                            },
+                        shadows =
+                            expr.fragment.shadows.map {
+                                it.copy(
+                                    shadowed = it.shadowed?.let { s -> relativizeSite(s, projectRoot) },
+                                    wins = it.wins?.let { s -> relativizeSite(s, projectRoot) },
+                                )
+                            },
+                    ),
+                )
+
+            is ModuleExpr.Ref ->
+                expr.copy(
+                    at = relativizeSite(expr.at, projectRoot),
+                    file = expr.file?.let { relativizePath(it, projectRoot) },
+                )
+
+            is ModuleExpr.Plus ->
+                ModuleExpr.Plus(relativizeExpr(expr.left, projectRoot), relativizeExpr(expr.right, projectRoot))
+
+            is ModuleExpr.Overriding ->
+                ModuleExpr.Overriding(relativizeExpr(expr.left, projectRoot), relativizeExpr(expr.right, projectRoot))
+
+            is ModuleExpr.OverridingConfig ->
+                ModuleExpr.OverridingConfig(
+                    relativizeExpr(expr.left, projectRoot),
+                    relativizeSite(expr.at, projectRoot),
+                )
+
+            is ModuleExpr.Choice -> ModuleExpr.Choice(expr.branches.map { relativizeExpr(it, projectRoot) })
+
+            is ModuleExpr.BoundTo -> ModuleExpr.BoundTo(relativizeExpr(expr.left, projectRoot), expr.key)
+
+            is ModuleExpr.Unread -> expr.copy(at = relativizeSite(expr.at, projectRoot))
+        }
+
+    private fun relativizeSite(site: FactSite, projectRoot: Path): FactSite =
+        site.copy(file = relativizePath(site.file, projectRoot))
 
     /** Match `kotlinc` 2.5.0: suppress a WARNING on the exact same source coordinate as an ERROR. */
     private fun filterSuppressedWarnings(findings: List<GraphFinding>): List<GraphFinding> {

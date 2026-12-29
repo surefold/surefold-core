@@ -101,8 +101,8 @@ object IncrementalGraphGateSuite : Suite(concurrent = false) {
                 multiFileProject(dir)
                 runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
 
-                // Delete ONLY committed.bin, leaving Kotlin's incremental cache intact.
-                dir.resolve("build/surefold-graph-store/main/committed.bin").toFile().delete()
+                // Delete ONLY committed/committed.bin, leaving Kotlin's incremental cache intact.
+                dir.resolve("build/surefold-graph-store/main/committed/committed.bin").toFile().delete()
                 source(dir, "main", PROVIDER_MISSING, "Provider.kt")
 
                 val ic = run(dir, "compileKotlin")
@@ -273,6 +273,50 @@ object IncrementalGraphGateSuite : Suite(concurrent = false) {
                 withClue("ic=${ic.output}\nclean=${clean.output}") {
                     ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
                     surefoldLines(ic.output, dir) shouldBe surefoldLines(clean.output, dir)
+                }
+            }
+        }
+
+        test("dedicated committed outputs.dir supports UP-TO-DATE and FROM-CACHE across two checkouts") {
+            withTempDirectory { cacheDir ->
+                val cacheSettings = cacheDir.toFile().canonicalPath
+                val cacheBlock =
+                    """
+
+                    buildCache {
+                        local { directory = file("$cacheSettings") }
+                    }
+                    """
+                        .trimIndent()
+                withTempDirectory { checkoutA ->
+                    multiFileProject(checkoutA)
+                    checkoutA.resolve("settings.gradle.kts").toFile().appendText(cacheBlock)
+                    val first = runner(checkoutA, "compileKotlin", "--build-cache").build()
+                    first.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    val upToDate = runner(checkoutA, "compileKotlin", "--build-cache").build()
+                    upToDate.task(":compileKotlin")?.outcome shouldBe TaskOutcome.UP_TO_DATE
+
+                    withTempDirectory { checkoutB ->
+                        multiFileProject(checkoutB)
+                        checkoutB.resolve("settings.gradle.kts").toFile().appendText(cacheBlock)
+                        val restored = runner(checkoutB, "compileKotlin", "--build-cache").build()
+                        val appPath = checkoutB.resolve("src/main/kotlin/App.kt").toFile().canonicalPath
+                        withClue(restored.output) {
+                            restored.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FROM_CACHE
+                            checkoutB
+                                .resolve("build/surefold-graph-store/main/committed/committed.bin")
+                                .toFile()
+                                .exists() shouldBe true
+                        }
+                        // Next incremental provider-only invalid edit after FROM-CACHE must fail at App.kt:9:35.
+                        source(checkoutB, "main", PROVIDER_MISSING, "Provider.kt")
+                        val rejected = run(checkoutB, "compileKotlin", "--build-cache")
+                        withClue(rejected.output) {
+                            rejected.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                            rejected.output shouldContain "e: file://$appPath:9:35"
+                            rejected.output shouldContain "surefold-app: Pump needs Missing, and nothing builds it"
+                        }
+                    }
                 }
             }
         }

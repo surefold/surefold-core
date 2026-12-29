@@ -201,7 +201,7 @@ object GraphFactStoreSuite : Suite() {
                 (cached as LoadResult.Fallback).reason shouldContain "cache"
 
                 // Corrupt one byte of the committed payload -> checksum catches it without throwing.
-                val committedPath = dir.resolve("committed.bin")
+                val committedPath = dir.resolve("committed/committed.bin")
                 val bytes = committedPath.readBytes()
                 bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0xFF).toByte()
                 committedPath.writeBytes(bytes)

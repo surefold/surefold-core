@@ -97,7 +97,9 @@ internal class ApplicationChecker(
             loaded.snapshot.files.values.forEach { putAll(it.declarations) }
             putAll(fileFacts.declarations)
         }
-        if (resolveExpr(appRoot.expr, declarations, fileFacts.file).unread != null) return false
+        val missingId = reason.substringBefore(", which has no source here").trim()
+        val missingKnown = declarations.keys.any { it.callableId == missingId }
+        if (!missingKnown && resolveExpr(appRoot.expr, declarations, fileFacts.file).unread != null) return false
         // Record this exact deferral so GraphGateMain authoritatively validates this root without guessing.
         recordDeferredRoot(config, rootName)
         return true

@@ -12,6 +12,8 @@ import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.provider.Provider
+import org.jetbrains.kotlin.gradle.plugin.FilesOptionKind
+import org.jetbrains.kotlin.gradle.plugin.FilesSubpluginOption
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
@@ -47,17 +49,15 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
             }
         }
 
-        val storePath =
-            project.layout.buildDirectory
-                .dir("surefold-graph-store/${kotlinCompilation.compilationName}")
-                .get()
-                .asFile
-                .toPath()
+        val storeFile =
+            project.layout.buildDirectory.dir("surefold-graph-store/${kotlinCompilation.compilationName}").get().asFile
+        val storePath = storeFile.toPath()
         val pluginClasspathConfig =
             project.configurations.findByName("kotlinCompilerPluginClasspathMain")
                 ?: project.configurations.findByName("kotlinCompilerPluginClasspath")
         val fingerprint = project.provider {
             computeInputFingerprint(
+                projectDir = project.projectDir,
                 checkerVersion = checker("version"),
                 verbose = verbose.get(),
                 allWarningsAsErrors = effectiveWarningsAsErrors(project, kotlinCompilation),
@@ -65,41 +65,37 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                 compileClasspath = kotlinCompilation.compileDependencyFiles.files.toList(),
             )
         }
-        val epoch = project.provider {
-            val urls = pluginClasspathConfig?.files.orEmpty().map { file -> file.toURI().toURL() }.toTypedArray()
-            invokeCurrentEpoch(urls, storePath.toAbsolutePath().toString(), fingerprint.get())
-        }
-        wireCompletionGate(project, kotlinCompilation, storePath, fingerprint, epoch, pluginClasspathConfig)
+        wireCompletionGate(project, kotlinCompilation, storePath, fingerprint, pluginClasspathConfig)
 
         return project.provider {
             listOf(
                 SubpluginOption("verbose", verbose.get().toString()),
                 SubpluginOption("test", "false"),
-                SubpluginOption("graphStoreDir", storePath.toAbsolutePath().toString()),
+                FilesSubpluginOption("graphStoreDir", listOf(storeFile), FilesOptionKind.INTERNAL),
                 SubpluginOption("graphAttemptId", "@file"),
                 SubpluginOption("graphInputFingerprint", fingerprint.get()),
             )
         }
     }
 
-    @Suppress("LongParameterList")
     private fun wireCompletionGate(
         project: Project,
         kotlinCompilation: KotlinCompilation<*>,
         storePath: Path,
         fingerprintProvider: Provider<String>,
-        epochProvider: Provider<String>,
         pluginClasspathConfig: org.gradle.api.artifacts.Configuration?,
     ) {
         val sourceFiles = kotlinCompilation.defaultSourceSet.kotlin.files
+        val committedDir = storePath.resolve("committed")
         project.tasks.named(kotlinCompilation.compileKotlinTaskName).configure { task ->
-            // Track epoch as a task input: missing/corrupt committed state triggers ONE automatic fresh compile.
-            task.inputs.property("surefoldGraphEpoch", epochProvider)
+            // Dedicated committed/ outputs.dir pairs deterministic committed.bin with .class outputs for FROM-CACHE.
+            task.outputs.dir(committedDir.toFile())
 
             val attemptFile = storePath.resolve("attempt.id")
             var currentAttempt = ""
             task.doFirst {
                 Files.createDirectories(storePath)
+                Files.createDirectories(committedDir)
                 currentAttempt = UUID.randomUUID().toString()
                 Files.writeString(attemptFile, currentAttempt)
             }
@@ -122,7 +118,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                         storeDir = storePath.toAbsolutePath().toString(),
                         attemptId = attempt,
                         inputFingerprint = fingerprintProvider.get(),
-                        epoch = epochProvider.get(),
+                        epoch = "deterministic",
+                        projectDir = project.projectDir.canonicalPath,
                         sourcePaths = sourcePaths,
                         allWarningsAsErrors = werror,
                         restoredFromCache = task.state.skipMessage == "FROM-CACHE",
@@ -135,19 +132,6 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         }
     }
 
-    private fun invokeCurrentEpoch(urls: Array<URL>, storeDir: String, inputFingerprint: String): String {
-        if (urls.isEmpty()) return "recover-${UUID.randomUUID()}"
-        return try {
-            URLClassLoader(urls, SurefoldCheckerPlugin::class.java.classLoader).use { loader ->
-                val gateClass = loader.loadClass("dev.surefold.app.compiler.GraphGateMain")
-                val method = gateClass.getMethod("currentEpoch", String::class.java, String::class.java)
-                method.invoke(null, storeDir, inputFingerprint) as String
-            }
-        } catch (_: ReflectiveOperationException) {
-            "recover-${UUID.randomUUID()}"
-        }
-    }
-
     @Suppress("LongParameterList")
     private fun invokeGate(
         urls: Array<URL>,
@@ -155,6 +139,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         attemptId: String,
         inputFingerprint: String,
         epoch: String,
+        projectDir: String,
         sourcePaths: Array<String>,
         allWarningsAsErrors: Boolean,
         restoredFromCache: Boolean,
@@ -165,6 +150,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
             val method =
                 gateClass.getMethod(
                     "runGate",
+                    String::class.java,
                     String::class.java,
                     String::class.java,
                     String::class.java,
@@ -180,6 +166,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                 attemptId,
                 inputFingerprint,
                 epoch,
+                projectDir,
                 sourcePaths,
                 allWarningsAsErrors,
                 restoredFromCache,
@@ -212,21 +199,28 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     private fun computeInputFingerprint(
+        projectDir: java.io.File,
         checkerVersion: String,
         verbose: Boolean,
         allWarningsAsErrors: Boolean,
         compileClasspath: List<java.io.File>,
     ): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        digest.update("v4|$checkerVersion|$verbose|$allWarningsAsErrors|".toByteArray(Charsets.UTF_8))
+        digest.update("v5|$checkerVersion|$verbose|$allWarningsAsErrors|".toByteArray(Charsets.UTF_8))
         for (entry in compileClasspath) {
-            hashClasspathEntry(digest, entry)
+            hashClasspathEntry(digest, projectDir, entry)
         }
         return HexFormat.of().formatHex(digest.digest())
     }
 
-    private fun hashClasspathEntry(digest: MessageDigest, entry: java.io.File) {
-        digest.update(entry.absolutePath.toByteArray(Charsets.UTF_8))
+    private fun hashClasspathEntry(digest: MessageDigest, projectDir: java.io.File, entry: java.io.File) {
+        val label =
+            if (entry.toPath().startsWith(projectDir.toPath())) {
+                entry.relativeTo(projectDir).invariantSeparatorsPath
+            } else {
+                entry.name
+            }
+        digest.update(label.toByteArray(Charsets.UTF_8))
         digest.update(':'.code.toByte())
         when {
             entry.isFile -> {
