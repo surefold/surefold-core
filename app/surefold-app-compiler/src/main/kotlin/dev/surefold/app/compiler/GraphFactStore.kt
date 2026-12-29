@@ -53,19 +53,20 @@ internal data class GraphSnapshot(
         val affectedDecls = seedAffectedDecls(changedFiles, changedTypes, index.declsByType, previous)
         expandReverse(affectedDecls, index.reverseDecls)
 
-        val surviving = files.values.flatMapTo(mutableSetOf()) { it.roots.map { r -> r.name } }
-        val roots = linkedSetOf<AppRoot>()
-        changedFiles.forEach { file -> files[file]?.roots?.let(roots::addAll) }
-        changedTypes.forEach { type -> index.rootsByType[type]?.let(roots::addAll) }
-        affectedDecls.forEach { key -> index.rootsByDecl[key]?.let(roots::addAll) }
-        return roots.filter { it.name in surviving }.sortedBy { it.name }
+        // Use old edges for selection only; always return the current AppRoot objects from this snapshot.
+        val currentRootsByName = files.values.flatMap { it.roots }.associateBy { it.name }
+        val selectedNames = linkedSetOf<String>()
+        changedFiles.forEach { file -> files[file]?.roots?.forEach { selectedNames += it.name } }
+        changedTypes.forEach { type -> index.rootsByType[type]?.let(selectedNames::addAll) }
+        affectedDecls.forEach { key -> index.rootsByDecl[key]?.let(selectedNames::addAll) }
+        return selectedNames.mapNotNull { currentRootsByName[it] }.sortedBy { it.name }
     }
 
     private fun buildReverseIndex(previous: GraphSnapshot?): ReverseIndex {
         val reverseDecls = mutableMapOf<DeclKey, MutableSet<DeclKey>>()
-        val rootsByDecl = mutableMapOf<DeclKey, MutableList<AppRoot>>()
+        val rootsByDecl = mutableMapOf<DeclKey, MutableSet<String>>()
         val declsByType = mutableMapOf<String, MutableSet<DeclKey>>()
-        val rootsByType = mutableMapOf<String, MutableList<AppRoot>>()
+        val rootsByType = mutableMapOf<String, MutableSet<String>>()
 
         val allFacts = files.values + previous?.files?.values.orEmpty()
         for (facts in allFacts) {
@@ -74,9 +75,9 @@ internal data class GraphSnapshot(
                 typesOf(decl.expr).forEach { declsByType.getOrPut(it) { mutableSetOf() } += key }
             }
             for (root in facts.roots) {
-                refsOf(root.expr).forEach { rootsByDecl.getOrPut(it) { mutableListOf() } += root }
-                typesOf(root.expr).forEach { rootsByType.getOrPut(it) { mutableListOf() } += root }
-                root.rootKey?.let { rootsByType.getOrPut(it) { mutableListOf() } += root }
+                refsOf(root.expr).forEach { rootsByDecl.getOrPut(it) { mutableSetOf() } += root.name }
+                typesOf(root.expr).forEach { rootsByType.getOrPut(it) { mutableSetOf() } += root.name }
+                root.rootKey?.let { rootsByType.getOrPut(it) { mutableSetOf() } += root.name }
             }
         }
         return ReverseIndex(reverseDecls, rootsByDecl, declsByType, rootsByType)
@@ -84,9 +85,9 @@ internal data class GraphSnapshot(
 
     private class ReverseIndex(
         val reverseDecls: Map<DeclKey, Set<DeclKey>>,
-        val rootsByDecl: Map<DeclKey, List<AppRoot>>,
+        val rootsByDecl: Map<DeclKey, Set<String>>,
         val declsByType: Map<String, Set<DeclKey>>,
-        val rootsByType: Map<String, List<AppRoot>>,
+        val rootsByType: Map<String, Set<String>>,
     )
 
     private fun seedAffectedDecls(
@@ -142,7 +143,7 @@ internal class GraphFactStore(private val directory: Path) {
         Files.createDirectories(directory)
         val stagingFile = stagingFileFor(attemptId)
         val tmp = directory.resolve("${stagingFile.fileName}.tmp")
-        Files.write(tmp, encodeSnapshot(snapshot))
+        Files.write(tmp, encodeSnapshot(snapshot, attemptId = attemptId))
         moveReplacing(tmp, stagingFile)
     }
 
@@ -156,8 +157,12 @@ internal class GraphFactStore(private val directory: Path) {
                 abortStaging(attemptId)
                 return false
             }
-        val decoded = decodeSnapshot(bytes)
-        if (decoded !is LoadResult.Ready || decoded.snapshot.inputFingerprint != expectedFingerprint) {
+        val decoded = decodeWithAttempt(bytes)
+        if (
+            decoded !is DecodeResult.Ok ||
+                decoded.decoded.attemptId != attemptId ||
+                decoded.decoded.snapshot.inputFingerprint != expectedFingerprint
+        ) {
             abortStaging(attemptId)
             return false
         }

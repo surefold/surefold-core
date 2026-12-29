@@ -24,10 +24,13 @@ internal fun sha256Hex(value: String): String = sha256Hex(value.toByteArray(Char
 internal fun sha256Hex(bytes: ByteArray): String =
     HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
-internal fun encodeSnapshot(snapshot: GraphSnapshot): ByteArray {
+internal data class DecodedSnapshot(val snapshot: GraphSnapshot, val attemptId: String?)
+
+internal fun encodeSnapshot(snapshot: GraphSnapshot, attemptId: String? = null): ByteArray {
     val payload = ByteArrayOutputStream()
     DataOutputStream(payload).use { out ->
         out.writeUTF(snapshot.inputFingerprint)
+        out.writeNullableUtf(attemptId)
         out.writeInt(snapshot.sourceHashes.size)
         snapshot.sourceHashes.toSortedMap().forEach { (path, hash) ->
             out.writeUTF(path)
@@ -50,32 +53,45 @@ internal fun encodeSnapshot(snapshot: GraphSnapshot): ByteArray {
 }
 
 internal fun decodeSnapshot(bytes: ByteArray): LoadResult =
+    when (val result = decodeWithAttempt(bytes)) {
+        is DecodeResult.Ok -> LoadResult.Ready(result.decoded.snapshot)
+        is DecodeResult.Bad -> LoadResult.Fallback(result.reason)
+    }
+
+internal sealed interface DecodeResult {
+    data class Ok(val decoded: DecodedSnapshot) : DecodeResult
+
+    data class Bad(val reason: String) : DecodeResult
+}
+
+internal fun decodeWithAttempt(bytes: ByteArray): DecodeResult =
     try {
         DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-            if (input.readInt() != MAGIC) return LoadResult.Fallback("corrupt committed state: bad magic")
+            if (input.readInt() != MAGIC) return DecodeResult.Bad("corrupt committed state: bad magic")
             val version = input.readInt()
             if (version != FORMAT_VERSION) {
-                return LoadResult.Fallback("corrupt committed state: unsupported version $version")
+                return DecodeResult.Bad("corrupt committed state: unsupported version $version")
             }
             val expectedChecksum = input.readUTF()
             val length = input.readInt()
             if (length < 0 || length != input.available()) {
-                return LoadResult.Fallback("corrupt committed state: invalid payload length")
+                return DecodeResult.Bad("corrupt committed state: invalid payload length")
             }
             val payload = ByteArray(length)
             input.readFully(payload)
             if (sha256Hex(payload) != expectedChecksum) {
-                return LoadResult.Fallback("corrupt committed state: checksum mismatch")
+                return DecodeResult.Bad("corrupt committed state: checksum mismatch")
             }
-            LoadResult.Ready(readPayload(payload))
+            DecodeResult.Ok(readPayload(payload))
         }
     } catch (_: Exception) {
-        LoadResult.Fallback("corrupt committed state: unreadable binary format")
+        DecodeResult.Bad("corrupt committed state: unreadable binary format")
     }
 
-private fun readPayload(payload: ByteArray): GraphSnapshot =
+private fun readPayload(payload: ByteArray): DecodedSnapshot =
     DataInputStream(ByteArrayInputStream(payload)).use { input ->
         val fingerprint = input.readUTF()
+        val attemptId = input.readNullableUtf()
         val hashes = linkedMapOf<String, String>()
         repeat(input.readInt()) { hashes[input.readUTF()] = input.readUTF() }
         val files = linkedMapOf<String, FileGraphFacts>()
@@ -83,7 +99,10 @@ private fun readPayload(payload: ByteArray): GraphSnapshot =
             val facts = readFileFacts(input)
             files[facts.file] = facts
         }
-        GraphSnapshot(inputFingerprint = fingerprint, sourceHashes = hashes, files = files)
+        DecodedSnapshot(
+            snapshot = GraphSnapshot(inputFingerprint = fingerprint, sourceHashes = hashes, files = files),
+            attemptId = attemptId,
+        )
     }
 
 private fun writeFileFacts(out: DataOutputStream, facts: FileGraphFacts) {

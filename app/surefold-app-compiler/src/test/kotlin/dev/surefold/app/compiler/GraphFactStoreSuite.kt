@@ -160,6 +160,14 @@ object GraphFactStoreSuite : Suite() {
                 gradleC.commit(attemptId = "attempt-e", expectedFingerprint = "fp-1") shouldBe false
                 (gradleC.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapA
 
+                // Valid snapshot bytes from a live attempt-b2 copied into attempt-c's staging file -> rejected, A
+                // preserved.
+                compilerB.stage(snapB, attemptId = "attempt-b2")
+                val stagingC = gradleC.stagingFileFor("attempt-c")
+                Files.write(stagingC, compilerB.stagingFileFor("attempt-b2").readBytes())
+                gradleC.commit(attemptId = "attempt-c", expectedFingerprint = "fp-1") shouldBe false
+                (gradleC.loadCommitted("fp-1") as LoadResult.Ready).snapshot shouldBe snapA
+
                 // Valid new attempt across separate compiler/Gradle store instances promotes cleanly.
                 val compilerF = GraphFactStore(dir)
                 compilerF.stage(snapB, attemptId = "attempt-f")
@@ -441,6 +449,53 @@ object GraphFactStoreSuite : Suite() {
             afterPrivateEdit.affectedRoots(changedFiles = setOf("p/One.kt"), previous = previous).map {
                 it.name
             } shouldBe listOf("app.One")
+
+            // Replacing deleted provider reference in App.kt returns ONLY the current AppRoot object (not old + new).
+            val newRoot =
+                AppRoot(
+                    name = "app.App",
+                    rootKey = "t.App",
+                    rootSite = FactSite("app/App.kt", 1, 1),
+                    unreadSite = FactSite("app/App.kt", 1, 1),
+                    expr = ModuleExpr.Nodes(nodes("t.App")),
+                )
+            val afterReplace =
+                previous.copy(
+                    files =
+                        previous.merge(
+                            stagedFiles =
+                                mapOf("app/App.kt" to FileGraphFacts("app/App.kt", emptyMap(), listOf(newRoot))),
+                            deletedFiles = setOf("p/Leaf.kt"),
+                        ),
+                )
+            afterReplace.affectedRoots(changedFiles = setOf("p/Leaf.kt", "app/App.kt"), previous = previous) shouldBe
+                listOf(newRoot)
+
+            // Moved root: app.App moved from app/App.kt to app/MovedApp.kt returns only the moved current AppRoot.
+            val movedRoot =
+                newRoot.copy(
+                    rootSite = FactSite("app/MovedApp.kt", 2, 1),
+                    unreadSite = FactSite("app/MovedApp.kt", 2, 1),
+                )
+            val afterMove =
+                previous.copy(
+                    files =
+                        previous.merge(
+                            stagedFiles =
+                                mapOf(
+                                    "app/MovedApp.kt" to
+                                        FileGraphFacts("app/MovedApp.kt", emptyMap(), listOf(movedRoot)),
+                                ),
+                            deletedFiles = setOf("app/App.kt"),
+                        ),
+                )
+            afterMove.affectedRoots(changedFiles = setOf("app/App.kt", "app/MovedApp.kt"), previous = previous) shouldBe
+                listOf(movedRoot)
+
+            // Removed root: app.App deleted returns empty list (does not resurrect old AppRoot).
+            val afterRemoveRoot =
+                previous.copy(files = previous.merge(stagedFiles = emptyMap(), deletedFiles = setOf("app/App.kt")))
+            afterRemoveRoot.affectedRoots(changedFiles = setOf("app/App.kt"), previous = previous) shouldBe emptyList()
         }
     }
 }
