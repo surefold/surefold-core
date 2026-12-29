@@ -57,7 +57,7 @@ internal class ApplicationChecker(
         val unreadSite = declarationNameSite(declaration, file) ?: rootSite
         val fragment =
             graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
-                ?: resolveFromCommittedStore(declaration, file, gave.at)
+                ?: resolveFromCommittedStore(declaration, file, gave.at, sitesByOffset)
         val findings = validateGraph(declaration.rootKey(), rootSite, fragment, gave.at, unreadSite)
 
         findings.forEach { finding ->
@@ -76,12 +76,14 @@ internal class ApplicationChecker(
         declaration: FirClass,
         file: FirFile?,
         reason: String?,
+        sitesByOffset: MutableMap<Int, KtSourceElement>,
     ): GraphFragment? {
         val config = graphStore ?: return null
         if (file == null || reason?.contains("has no source here") != true) return null
         val loaded = GraphFactStore(config.directory).loadCommitted(config.inputFingerprint)
         if (loaded !is LoadResult.Ready) return null
-        val fileFacts = extractFileFacts(file)
+        // Populate sitesByOffset so diagnostics anchor at the exact reference site (not the class declaration).
+        val fileFacts = extractFileFacts(file, sitesByOffset)
         val rootName = declaration.symbol.classId.asFqNameString()
         val appRoot = fileFacts.roots.firstOrNull { it.name == rootName } ?: return null
         val declarations = buildMap {

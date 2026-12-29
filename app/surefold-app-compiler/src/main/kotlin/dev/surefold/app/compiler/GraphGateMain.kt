@@ -2,79 +2,65 @@ package dev.surefold.app.compiler
 
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.ConcurrentHashMap
-import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
-import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
-import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
-import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
-import org.jetbrains.kotlin.fir.declarations.FirFile
-
-/** Configuration passed from Gradle via public `SubpluginOption`s (spec 0325). */
-internal data class GraphStoreConfig(
-    val directory: Path,
-    val attemptId: String,
-    val inputFingerprint: String,
-)
+import java.util.UUID
 
 /**
- * Records per-file [FileGraphFacts] during normal Kotlin FIR analysis into the current attempt's staging file without
- * crossing file boundaries or touching `committed.bin` (spec 0325).
- */
-internal class GraphFactsRecorder(private val config: GraphStoreConfig) : FirFileChecker(MppCheckerKind.Common) {
-    private val store = GraphFactStore(config.directory)
-    private val collected = ConcurrentHashMap<String, FileGraphFacts>()
-    private val writeLock = Any()
-
-    private fun resolveAttemptId(): String {
-        if (config.attemptId != "@file") return config.attemptId
-        val attemptFile = config.directory.resolve("attempt.id")
-        return if (Files.exists(attemptFile)) Files.readString(attemptFile).trim() else "default"
-    }
-
-    context(context: CheckerContext, reporter: DiagnosticReporter)
-    override fun check(declaration: FirFile) {
-        val attemptId = resolveAttemptId()
-        val facts = extractFileFacts(declaration)
-        collected[facts.file] = facts
-        synchronized(writeLock) {
-            store.stage(
-                GraphSnapshot(
-                    inputFingerprint = config.inputFingerprint,
-                    sourceHashes = emptyMap(),
-                    files = collected.toMap(),
-                ),
-                attemptId = attemptId,
-            )
-        }
-    }
-}
-
-/**
- * Completion gate invoked by `SurefoldCheckerPlugin` after `compileKotlin` succeeds (spec 0325).
+ * Pure-JVM completion gate invoked by `SurefoldCheckerPlugin` after `compileKotlin` succeeds (spec 0325).
  *
- * Uses the exact same [GraphFactStore], [resolveExpr], and [validateGraph] implementation as the compiler plugin.
- * Invoked reflectively over the resolved compiler-plugin classpath so `surefold-app-gradle` never duplicates validation
- * logic and `surefold-app-compiler` never depends on `gradleApi()`.
+ * Holds zero `org.jetbrains.kotlin.*` compiler dependencies so it loads cleanly in Gradle's classloader while reusing
+ * the exact same [GraphFactStore], [resolveExpr], and [validateGraph] implementation as the compiler plugin.
  */
 object GraphGateMain {
     /**
-     * Validate every affected **unchanged** application root against merged committed + staged facts.
-     *
-     * Returns a non-empty list of formatted diagnostic lines when the task must fail; returns an empty list on pass
-     * (after atomically committing the updated snapshot).
+     * Returns the stable recovery epoch stored beside `committed.bin` when healthy and matching [inputFingerprint], or
+     * a fresh `recover-<uuid>` epoch when missing, corrupt, or mismatched. Changing this task input causes Gradle and
+     * Kotlin 2.5.0 to automatically perform one clean full compilation and then immediately resume pure IC.
+     */
+    @JvmStatic
+    fun currentEpoch(storeDir: String, inputFingerprint: String): String {
+        val storePath = Path.of(storeDir)
+        val store = GraphFactStore(storePath)
+        val epochFile = storePath.resolve("committed.epoch")
+        val loaded = store.loadCommitted(inputFingerprint)
+        if (loaded is LoadResult.Ready && Files.exists(epochFile)) {
+            val stored = Files.readString(epochFile).trim()
+            if (stored.isNotEmpty()) return stored
+        }
+        return "recover-${UUID.randomUUID()}"
+    }
+
+    /**
+     * Validate every affected application root (unchanged roots and dirty roots whose transitive dependencies also
+     * changed in the same run) against merged committed + staged facts.
      */
     @JvmStatic
     fun runGate(
         storeDir: String,
         attemptId: String,
         inputFingerprint: String,
+        epoch: String,
         currentSourcePaths: Array<String>,
         allWarningsAsErrors: Boolean,
         restoredFromCache: Boolean,
     ): Array<String> {
-        val store = GraphFactStore(Path.of(storeDir))
+        val storePath = Path.of(storeDir)
+        val store = GraphFactStore(storePath)
         val currentHashes = computeHashes(currentSourcePaths)
-        val stagedSnapshot = readValidStaging(store, attemptId, inputFingerprint)
+        val stagingFile = store.stagingFileFor(attemptId)
+        val stagedSnapshot =
+            if (Files.exists(stagingFile)) {
+                readValidStaging(store, attemptId, inputFingerprint)
+                    ?: run {
+                        store.abortStaging(attemptId)
+                        invalidateCommitted(storePath)
+                        return arrayOf(
+                            "e: surefold-app: graph staging state was corrupt or mismatched; " +
+                                "cleared store so the next build performs fresh analysis",
+                        )
+                    }
+            } else {
+                null
+            }
         val stagedFiles = stagedSnapshot?.files.orEmpty()
         val committed =
             when (val loaded = store.loadCommitted(inputFingerprint, restoredFromCache = restoredFromCache)) {
@@ -83,13 +69,69 @@ object GraphGateMain {
             }
 
         if (committed == null) {
-            // Fresh / fallback build: kotlinc already compiled and checked every file. Seed committed state.
-            val seed = GraphSnapshot(inputFingerprint, currentHashes, stagedFiles)
-            store.stage(seed, attemptId = attemptId)
-            store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)
-            return emptyArray()
+            return handleFallbackCommit(
+                store = store,
+                storePath = storePath,
+                attemptId = attemptId,
+                inputFingerprint = inputFingerprint,
+                epoch = epoch,
+                currentHashes = currentHashes,
+                stagedFiles = stagedFiles,
+            )
         }
 
+        return validateAndCommit(
+            store = store,
+            storePath = storePath,
+            attemptId = attemptId,
+            inputFingerprint = inputFingerprint,
+            epoch = epoch,
+            committed = committed,
+            currentHashes = currentHashes,
+            stagedFiles = stagedFiles,
+            allWarningsAsErrors = allWarningsAsErrors,
+        )
+    }
+
+    private fun handleFallbackCommit(
+        store: GraphFactStore,
+        storePath: Path,
+        attemptId: String,
+        inputFingerprint: String,
+        epoch: String,
+        currentHashes: Map<String, String>,
+        stagedFiles: Map<String, FileGraphFacts>,
+    ): Array<String> {
+        if (!stagedFiles.keys.containsAll(currentHashes.keys)) {
+            store.abortStaging(attemptId)
+            invalidateCommitted(storePath)
+            return arrayOf(
+                "e: surefold-app: committed graph state is missing or invalid and not all sources were recompiled; " +
+                    "run compileKotlin again for fresh analysis",
+            )
+        }
+        val seed = GraphSnapshot(inputFingerprint, currentHashes, stagedFiles)
+        store.stage(seed, attemptId = attemptId)
+        if (!store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)) {
+            invalidateCommitted(storePath)
+            return arrayOf("e: surefold-app: failed to commit initial graph fact store")
+        }
+        Files.writeString(storePath.resolve("committed.epoch"), epoch)
+        return emptyArray()
+    }
+
+    @Suppress("LongParameterList")
+    private fun validateAndCommit(
+        store: GraphFactStore,
+        storePath: Path,
+        attemptId: String,
+        inputFingerprint: String,
+        epoch: String,
+        committed: GraphSnapshot,
+        currentHashes: Map<String, String>,
+        stagedFiles: Map<String, FileGraphFacts>,
+        allWarningsAsErrors: Boolean,
+    ): Array<String> {
         val diff = committed.diffSources(currentHashes)
         val mergedFiles = committed.merge(stagedFiles = stagedFiles, deletedFiles = diff.deleted)
         val mergedSnapshot = GraphSnapshot(inputFingerprint, currentHashes, mergedFiles)
@@ -97,7 +139,7 @@ object GraphGateMain {
         val declarations = buildMap { mergedFiles.values.forEach { putAll(it.declarations) } }
 
         val (diagnostics, shouldFail) =
-            collectDiagnostics(affected, stagedFiles.keys, declarations, allWarningsAsErrors)
+            collectDiagnostics(affected, stagedFiles.keys, diff.allChanged, declarations, allWarningsAsErrors)
 
         if (shouldFail) {
             store.abortStaging(attemptId)
@@ -105,21 +147,28 @@ object GraphGateMain {
         }
 
         store.stage(mergedSnapshot, attemptId = attemptId)
-        store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)
+        if (!store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)) {
+            invalidateCommitted(storePath)
+            return arrayOf("e: surefold-app: failed to commit updated graph fact store")
+        }
+        Files.writeString(storePath.resolve("committed.epoch"), epoch)
         return diagnostics.toTypedArray()
     }
 
     private fun collectDiagnostics(
         affected: List<AppRoot>,
         recompiledFiles: Set<String>,
+        allChangedFiles: Set<String>,
         declarations: Map<DeclKey, ModuleDecl>,
         allWarningsAsErrors: Boolean,
     ): Pair<List<String>, Boolean> {
         val diagnostics = mutableListOf<String>()
         var shouldFail = false
         for (root in affected) {
-            // Recompiled roots were already checked and reported by kotlinc itself (no duplicate diagnostics).
-            if (root.rootSite.file in recompiledFiles) continue
+            val recompiled = root.rootSite.file in recompiledFiles
+            val otherFilesChanged = allChangedFiles.any { it != root.rootSite.file }
+            // Skip a recompiled root only when no other file changed in the same run (kotlinc already checked it).
+            if (recompiled && !otherFilesChanged) continue
             val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)
             val findings =
                 validateGraph(
@@ -136,6 +185,11 @@ object GraphGateMain {
             }
         }
         return diagnostics to shouldFail
+    }
+
+    private fun invalidateCommitted(storePath: Path) {
+        Files.deleteIfExists(storePath.resolve("committed.bin"))
+        Files.deleteIfExists(storePath.resolve("committed.epoch"))
     }
 
     private fun readValidStaging(

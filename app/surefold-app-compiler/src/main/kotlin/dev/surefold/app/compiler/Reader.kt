@@ -396,9 +396,11 @@ private val MODULE_PROP_NAME = Name.identifier("module")
  * across file boundaries (spec 0325).
  */
 @OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
-internal fun extractFileFacts(file: FirFile): FileGraphFacts {
+internal fun extractFileFacts(
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement> = mutableMapOf(),
+): FileGraphFacts {
     val path = filePath(file) ?: "unknown"
-    val sites = mutableMapOf<Int, KtSourceElement>()
     val declarations = linkedMapOf<DeclKey, ModuleDecl>()
     val roots = mutableListOf<AppRoot>()
 

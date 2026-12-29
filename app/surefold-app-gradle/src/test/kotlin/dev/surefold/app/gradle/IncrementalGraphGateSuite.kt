@@ -95,7 +95,86 @@ object IncrementalGraphGateSuite : Suite(concurrent = false) {
                 }
             }
         }
+
+        test("deleting committed.bin before provider-only invalid edit still fails compileKotlin matching clean") {
+            withTempDirectory { dir ->
+                multiFileProject(dir)
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                // Delete ONLY committed.bin, leaving Kotlin's incremental cache intact.
+                dir.resolve("build/surefold-graph-store/main/committed.bin").toFile().delete()
+                source(dir, "main", PROVIDER_MISSING, "Provider.kt")
+
+                val ic = run(dir, "compileKotlin")
+                val icDiags = surefoldLines(ic.output, dir)
+
+                val clean = run(dir, "clean", "compileKotlin")
+                val cleanDiags = surefoldLines(clean.output, dir)
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("editing App.run and transitive Leaf=Missing together with unchanged Mid fails matching clean") {
+            withTempDirectory { dir ->
+                multiFileProject(dir, providerSource = TRANSITIVE_MID, extraSources = mapOf("Leaf.kt" to LEAF_VALID))
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", APP_RUN_EDITED, "App.kt")
+                source(dir, "main", LEAF_MISSING, "Leaf.kt")
+
+                val ic = run(dir, "compileKotlin")
+                val icDiags = surefoldLines(ic.output, dir)
+
+                val clean = run(dir, "clean", "compileKotlin")
+                val cleanDiags = surefoldLines(clean.output, dir)
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.FAILED
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("dirty root referencing unchanged duplicate providers anchors warning at winning reference") {
+            withTempDirectory { dir ->
+                val noWerror =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            allWarningsAsErrors.set(false)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, noWerror, TWO_PUMPS)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", TWO_PUMPS, "Provider.kt")
+                source(dir, "main", APP_DUPLICATE_VALID_RUN, "App.kt")
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", APP_DUPLICATE_EDITED_RUN, "App.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val icDiags = surefoldLines(ic.output, dir)
+
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                val cleanDiags = surefoldLines(clean.output, dir)
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
     }
+}
+
+private fun surefoldLines(output: String, projectDir: Path): List<String> {
+    val root = projectDir.toFile().canonicalPath
+    return output
+        .lineSequence()
+        .filter { (it.startsWith("e: file://") || it.startsWith("w: file://")) && "surefold-app:" in it }
+        .map { it.replace(root, "<ROOT>") }
+        .toList()
 }
 
 private fun multiFileProject(
@@ -210,4 +289,47 @@ package probe
 import dev.surefold.app.Module
 
 val provider: Module = leaf
+"""
+
+private const val TWO_PUMPS =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+class Pump
+
+val firstPump: Module = single<Pump> { Pump() }
+val secondPump: Module = single<Pump> { Pump() }
+"""
+
+private const val APP_DUPLICATE_VALID_RUN =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.firstPump
+import probe.secondPump
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = firstPump + secondPump
+    override fun AppScope.run(root: Pump) = Unit
+}
+"""
+
+private const val APP_DUPLICATE_EDITED_RUN =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.firstPump
+import probe.secondPump
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = firstPump + secondPump
+    override fun AppScope.run(root: Pump) { val _ = root }
+}
 """
