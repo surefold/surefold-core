@@ -55,15 +55,12 @@ internal class ApplicationChecker(
         val file = context.containingFileSymbol?.fir
         val rootSite = siteOfIn(declaration.source, file, sitesByOffset) ?: FactSite(filePath(file) ?: "unknown")
         val unreadSite = declarationNameSite(declaration, file) ?: rootSite
-        val fragment =
-            graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
-                ?: resolveFromCommittedStore(declaration, file, gave.at, sitesByOffset)
+        // When a cross-file symbol lives in committed.bin, defer validation to GraphGateMain.doLast so there is ONE
+        // authoritative result against the complete merged snapshot (no premature stale errors or duplicate reports).
+        if (graph == null && canDeferToCommittedStore(declaration, file, gave.at)) return
+        val fragment = graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
         val findings = validateGraph(declaration.rootKey(), rootSite, fragment, gave.at, unreadSite)
-
-        findings.forEach { finding ->
-            val at = finding.at.startOffset?.let { sitesByOffset[it] } ?: declaration.source
-            reporter.reportOn(at, finding.kind.diagnostic(), finding.detail, context)
-        }
+        reportFindings(findings, sitesByOffset, declaration.source)
 
         if (verbose) {
             val unreached = graph?.unreachedFrom(declaration).orEmpty()
@@ -72,26 +69,35 @@ internal class ApplicationChecker(
         }
     }
 
-    private fun resolveFromCommittedStore(
+    context(context: CheckerContext, reporter: DiagnosticReporter)
+    private fun reportFindings(
+        findings: List<GraphFinding>,
+        sitesByOffset: Map<Int, KtSourceElement>,
+        fallback: KtSourceElement?,
+    ) {
+        findings.forEach { finding ->
+            val at = finding.at.startOffset?.let { sitesByOffset[it] } ?: fallback
+            reporter.reportOn(at, finding.kind.diagnostic(), finding.detail, context)
+        }
+    }
+
+    private fun canDeferToCommittedStore(
         declaration: FirClass,
         file: FirFile?,
         reason: String?,
-        sitesByOffset: MutableMap<Int, KtSourceElement>,
-    ): GraphFragment? {
-        val config = graphStore ?: return null
-        if (file == null || reason?.contains("has no source here") != true) return null
+    ): Boolean {
+        val config = graphStore ?: return false
+        if (file == null || reason?.contains("has no source here") != true) return false
         val loaded = GraphFactStore(config.directory).loadCommitted(config.inputFingerprint)
-        if (loaded !is LoadResult.Ready) return null
-        // Populate sitesByOffset so diagnostics anchor at the exact reference site (not the class declaration).
-        val fileFacts = extractFileFacts(file, sitesByOffset)
+        if (loaded !is LoadResult.Ready) return false
+        val fileFacts = extractFileFacts(file)
         val rootName = declaration.symbol.classId.asFqNameString()
-        val appRoot = fileFacts.roots.firstOrNull { it.name == rootName } ?: return null
+        val appRoot = fileFacts.roots.firstOrNull { it.name == rootName } ?: return false
         val declarations = buildMap {
             loaded.snapshot.files.values.forEach { putAll(it.declarations) }
             putAll(fileFacts.declarations)
         }
-        val resolved = resolveExpr(appRoot.expr, declarations, fileFacts.file)
-        return resolved.takeIf { it.unread == null }
+        return resolveExpr(appRoot.expr, declarations, fileFacts.file).unread == null
     }
 
     private fun FindingKind.diagnostic() =

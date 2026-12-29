@@ -120,6 +120,8 @@ private fun writeFileFacts(out: DataOutputStream, facts: FileGraphFacts) {
         writeSite(out, root.rootSite)
         writeSite(out, root.unreadSite)
         writeExpr(out, root.expr)
+        out.writeInt(root.suppressed.size)
+        root.suppressed.toSortedSet().forEach(out::writeUTF)
     }
 }
 
@@ -140,6 +142,7 @@ private fun readFileFacts(input: DataInputStream): FileGraphFacts {
                 rootSite = readSite(input),
                 unreadSite = readSite(input),
                 expr = readExpr(input),
+                suppressed = LinkedHashSet<String>().apply { repeat(input.readInt()) { add(input.readUTF()) } },
             )
         }
     return FileGraphFacts(file = file, declarations = decls, roots = roots)

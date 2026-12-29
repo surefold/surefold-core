@@ -67,11 +67,18 @@ internal class GraphFactsRecorder(private val config: GraphStoreConfig) : FirFil
                         it.attemptId == attemptId && it.snapshot.inputFingerprint == config.inputFingerprint
                     }
                     ?.snapshot
-                    ?.files
-                    .orEmpty()
+                    ?.files ?: taint(attemptId)
 
-            is DecodeResult.Bad -> emptyMap()
+            is DecodeResult.Bad -> taint(attemptId)
         }
+    }
+
+    private fun taint(attemptId: String): Map<String, FileGraphFacts> {
+        val staging = store.stagingFileFor(attemptId)
+        val taintFile = staging.resolveSibling("${staging.fileName}.corrupt")
+        Files.createDirectories(taintFile.parent)
+        Files.writeString(taintFile, "corrupt")
+        return emptyMap()
     }
 
     private companion object {

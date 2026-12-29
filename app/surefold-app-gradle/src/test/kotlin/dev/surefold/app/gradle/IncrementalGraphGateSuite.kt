@@ -165,6 +165,78 @@ object IncrementalGraphGateSuite : Suite(concurrent = false) {
                 }
             }
         }
+
+        test("simultaneous removal of Missing provider in App and repair in Leaf passes matching clean") {
+            withTempDirectory { dir ->
+                multiFileProject(
+                    dir,
+                    providerSource = TRANSITIVE_MID,
+                    appSource = APP_WITH_MISSING_PROVIDER,
+                    extraSources = mapOf("Leaf.kt" to LEAF_MISSING, "MissingProvider.kt" to MISSING_PROVIDER_FILE),
+                )
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                // Remove missingProvider from App and repair Leaf simultaneously while Mid stays unchanged.
+                source(dir, "main", APP_VALID, "App.kt")
+                source(dir, "main", LEAF_VALID, "Leaf.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    surefoldLines(ic.output, dir) shouldBe surefoldLines(clean.output, dir)
+                }
+            }
+        }
+
+        test("App.run plus unrelated file edit on duplicate fixture emits warning exactly once") {
+            withTempDirectory { dir ->
+                val noWerror =
+                    """
+                    kotlin {
+                        compilerOptions {
+                            allWarningsAsErrors.set(false)
+                        }
+                    }
+                    """
+                        .trimIndent()
+                project(dir, noWerror, TWO_PUMPS)
+                dir.resolve("src/main/kotlin/Under.kt").toFile().delete()
+                source(dir, "main", TWO_PUMPS, "Provider.kt")
+                source(dir, "main", APP_DUPLICATE_VALID_RUN, "App.kt")
+                source(dir, "main", "val unrelated = 1\n", "Unrelated.kt")
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", APP_DUPLICATE_EDITED_RUN, "App.kt")
+                source(dir, "main", "val unrelated = 2\n", "Unrelated.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val icDiags = surefoldLines(ic.output, dir)
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                val cleanDiags = surefoldLines(clean.output, dir)
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    icDiags.size shouldBe 1
+                    icDiags shouldBe cleanDiags
+                }
+            }
+        }
+
+        test("Suppress SUREFOLD_APP_DUPLICATE on unchanged root is honored after provider edit") {
+            withTempDirectory { dir ->
+                multiFileProject(
+                    dir,
+                    providerSource = TWO_PUMPS_UNIQUE,
+                    appSource = APP_SUPPRESSED_DUPLICATE,
+                )
+                runner(dir, "compileKotlin").build().task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+
+                source(dir, "main", TWO_PUMPS, "Provider.kt")
+                val ic = runner(dir, "compileKotlin").build()
+                val clean = runner(dir, "clean", "compileKotlin").build()
+                withClue("ic=${ic.output}\nclean=${clean.output}") {
+                    ic.task(":compileKotlin")?.outcome shouldBe TaskOutcome.SUCCESS
+                    surefoldLines(ic.output, dir) shouldBe surefoldLines(clean.output, dir)
+                }
+            }
+        }
     }
 }
 
@@ -331,5 +403,60 @@ import probe.secondPump
 object Main : SurefoldApp<Pump>() {
     override val module: Module = firstPump + secondPump
     override fun AppScope.run(root: Pump) { val _ = root }
+}
+"""
+
+private const val MISSING_PROVIDER_FILE =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+val missingProvider: Module = single<Missing> { Missing() }
+"""
+
+private const val APP_WITH_MISSING_PROVIDER =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.missingProvider
+import probe.provider
+
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = provider + missingProvider
+    override fun AppScope.run(root: Pump) = Unit
+}
+"""
+
+private const val TWO_PUMPS_UNIQUE =
+    """
+package probe
+
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+class Pump
+class Other
+
+val firstPump: Module = single<Pump> { Pump() }
+val secondPump: Module = single<Other> { Other() }
+"""
+
+private const val APP_SUPPRESSED_DUPLICATE =
+    """
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import probe.Pump
+import probe.firstPump
+import probe.secondPump
+
+@Suppress("SUREFOLD_APP_DUPLICATE", "SUREFOLD_APP_UNREACHABLE")
+object Main : SurefoldApp<Pump>() {
+    override val module: Module = firstPump + secondPump
+    override fun AppScope.run(root: Pump) = Unit
 }
 """

@@ -61,7 +61,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
                 checkerVersion = checker("version"),
                 verbose = verbose.get(),
                 allWarningsAsErrors = effectiveWarningsAsErrors(project, kotlinCompilation),
-                compileClasspath = kotlinCompilation.compileDependencyFiles.files.map { it.absolutePath }.sorted(),
+                compileClasspath =
+                    kotlinCompilation.compileDependencyFiles.files.sortedBy { file -> file.absolutePath },
             )
         }
         val epoch = project.provider {
@@ -214,11 +215,21 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         checkerVersion: String,
         verbose: Boolean,
         allWarningsAsErrors: Boolean,
-        compileClasspath: List<String>,
+        compileClasspath: List<java.io.File>,
     ): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        val raw = "v2|$checkerVersion|$verbose|$allWarningsAsErrors|${compileClasspath.joinToString(",")}"
-        return HexFormat.of().formatHex(digest.digest(raw.toByteArray(Charsets.UTF_8)))
+        digest.update("v3|$checkerVersion|$verbose|$allWarningsAsErrors|".toByteArray(Charsets.UTF_8))
+        for (file in compileClasspath) {
+            digest.update(file.absolutePath.toByteArray(Charsets.UTF_8))
+            digest.update(':'.code.toByte())
+            if (file.isFile) {
+                digest.update(file.length().toString().toByteArray(Charsets.UTF_8))
+                digest.update(':'.code.toByte())
+                digest.update(file.readBytes())
+            }
+            digest.update('\n'.code.toByte())
+        }
+        return HexFormat.of().formatHex(digest.digest())
     }
 
     private companion object {

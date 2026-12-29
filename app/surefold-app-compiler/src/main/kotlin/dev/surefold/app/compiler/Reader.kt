@@ -481,18 +481,53 @@ private fun extractAppRoot(
     if (declaration.superTypeRefs.none { it.coneType.classId == SUREFOLD_APP_CLASS_ID }) return null
     val rootSite = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
     val unreadSite = declarationNameSite(declaration, file) ?: rootSite
-    val init =
-        declaration.declarations
-            .filterIsInstance<org.jetbrains.kotlin.fir.declarations.FirProperty>()
-            .firstOrNull { it.name == MODULE_PROP_NAME }
-            ?.initializer
+    val prop =
+        declaration.declarations.filterIsInstance<org.jetbrains.kotlin.fir.declarations.FirProperty>().firstOrNull {
+            it.name == MODULE_PROP_NAME
+        }
+    val init = prop?.initializer
     val expr =
         if (init != null) {
             readExpr(init, file, sites)
         } else {
             ModuleExpr.Unread("a shape it does not know", rootSite)
         }
-    return AppRoot(declaration.symbol.classId.asFqNameString(), declaration.rootKey(), rootSite, unreadSite, expr)
+    val suppressed =
+        suppressedNames(file.annotations) +
+            suppressedNames(declaration.annotations) +
+            prop?.annotations?.let(::suppressedNames).orEmpty()
+    return AppRoot(
+        declaration.symbol.classId.asFqNameString(),
+        declaration.rootKey(),
+        rootSite,
+        unreadSite,
+        expr,
+        suppressed,
+    )
+}
+
+private fun suppressedNames(
+    annotations: List<org.jetbrains.kotlin.fir.expressions.FirAnnotation>,
+): Set<String> = buildSet {
+    annotations
+        .filter { it.annotationTypeRef.coneType.classId?.shortClassName?.asString() == "Suppress" }
+        .filterIsInstance<org.jetbrains.kotlin.fir.expressions.FirAnnotationCall>()
+        .flatMap { it.argumentList.arguments }
+        .forEach { extractStringLiterals(it, this) }
+}
+
+private fun extractStringLiterals(expression: FirExpression, out: MutableSet<String>) {
+    when (expression) {
+        is org.jetbrains.kotlin.fir.expressions.FirLiteralExpression -> (expression.value as? String)?.let(out::add)
+
+        is org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression ->
+            expression.arguments.forEach { extractStringLiterals(it, out) }
+
+        is org.jetbrains.kotlin.fir.expressions.FirCollectionLiteral ->
+            expression.argumentList.arguments.forEach { extractStringLiterals(it, out) }
+
+        else -> Unit
+    }
 }
 
 private fun readExpr(

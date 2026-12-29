@@ -47,6 +47,16 @@ object GraphGateMain {
         val store = GraphFactStore(storePath)
         val currentHashes = computeHashes(currentSourcePaths)
         val stagingFile = store.stagingFileFor(attemptId)
+        val taintFile = stagingFile.resolveSibling("${stagingFile.fileName}.corrupt")
+        if (Files.exists(taintFile)) {
+            Files.deleteIfExists(taintFile)
+            store.abortStaging(attemptId)
+            invalidateCommitted(storePath)
+            return arrayOf(
+                "e: surefold-app: graph staging state was corrupted during compilation; " +
+                    "cleared store so the next build performs fresh analysis",
+            )
+        }
         val stagedSnapshot =
             if (Files.exists(stagingFile)) {
                 readValidStaging(store, attemptId, inputFingerprint)
@@ -133,13 +143,22 @@ object GraphGateMain {
         allWarningsAsErrors: Boolean,
     ): Array<String> {
         val diff = committed.diffSources(currentHashes)
+        val missingStaged = (diff.edited + diff.added) - stagedFiles.keys
+        if (missingStaged.isNotEmpty()) {
+            store.abortStaging(attemptId)
+            invalidateCommitted(storePath)
+            return arrayOf(
+                "e: surefold-app: missing staged graph facts for changed source(s): " +
+                    "${missingStaged.sorted().joinToString(", ")}; cleared store for fresh analysis",
+            )
+        }
         val mergedFiles = committed.merge(stagedFiles = stagedFiles, deletedFiles = diff.deleted)
         val mergedSnapshot = GraphSnapshot(inputFingerprint, currentHashes, mergedFiles)
         val affected = mergedSnapshot.affectedRoots(changedFiles = diff.allChanged, previous = committed)
         val declarations = buildMap { mergedFiles.values.forEach { putAll(it.declarations) } }
 
         val (diagnostics, shouldFail) =
-            collectDiagnostics(affected, stagedFiles.keys, diff.allChanged, declarations, allWarningsAsErrors)
+            collectDiagnostics(affected, stagedFiles.keys, declarations, allWarningsAsErrors)
 
         if (shouldFail) {
             store.abortStaging(attemptId)
@@ -158,34 +177,56 @@ object GraphGateMain {
     private fun collectDiagnostics(
         affected: List<AppRoot>,
         recompiledFiles: Set<String>,
-        allChangedFiles: Set<String>,
         declarations: Map<DeclKey, ModuleDecl>,
         allWarningsAsErrors: Boolean,
     ): Pair<List<String>, Boolean> {
         val diagnostics = mutableListOf<String>()
         var shouldFail = false
-        for (root in affected) {
-            val recompiled = root.rootSite.file in recompiledFiles
-            val otherFilesChanged = allChangedFiles.any { it != root.rootSite.file }
-            // Skip a recompiled root only when no other file changed in the same run (kotlinc already checked it).
-            if (recompiled && !otherFilesChanged) continue
-            val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)
-            val findings =
-                validateGraph(
-                    root = root.rootKey,
-                    rootSite = root.rootSite,
-                    fragment = resolved,
-                    unreadSite = root.unreadSite,
-                )
-            for (finding in filterSuppressedWarnings(findings)) {
+        for (root in affected.filter { needsGateValidation(it, recompiledFiles, declarations) }) {
+            val findings = findingsForRoot(root, declarations)
+            for (finding in findings) {
                 val prefix = if (finding.severity == FindingSeverity.ERROR) "e:" else "w:"
-                diagnostics +=
-                    "$prefix file://${finding.at.file}:${finding.at.line ?: 1}:${finding.at.column ?: 1} ${finding.message}"
+                val line = finding.at.line ?: 1
+                val col = finding.at.column ?: 1
+                diagnostics += "$prefix file://${finding.at.file}:$line:$col ${finding.message}"
                 if (finding.severity == FindingSeverity.ERROR || allWarningsAsErrors) shouldFail = true
             }
         }
         return diagnostics to shouldFail
     }
+
+    private fun needsGateValidation(
+        root: AppRoot,
+        recompiledFiles: Set<String>,
+        declarations: Map<DeclKey, ModuleDecl>,
+    ): Boolean =
+        root.rootSite.file !in recompiledFiles ||
+            refsOfExpr(root.expr).any { key -> declarations[key]?.let { it.at.file !in recompiledFiles } == true }
+
+    private fun findingsForRoot(root: AppRoot, declarations: Map<DeclKey, ModuleDecl>): List<GraphFinding> {
+        val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)
+        val findings =
+            validateGraph(
+                    root = root.rootKey,
+                    rootSite = root.rootSite,
+                    fragment = resolved,
+                    unreadSite = root.unreadSite,
+                )
+                .filterNot { it.kind.diagnosticName() in root.suppressed }
+        return filterSuppressedWarnings(findings)
+    }
+
+    private fun refsOfExpr(expr: ModuleExpr): Set<DeclKey> =
+        when (expr) {
+            is ModuleExpr.Ref -> setOf(expr.key)
+            is ModuleExpr.Plus -> refsOfExpr(expr.left) + refsOfExpr(expr.right)
+            is ModuleExpr.Overriding -> refsOfExpr(expr.left) + refsOfExpr(expr.right)
+            is ModuleExpr.OverridingConfig -> refsOfExpr(expr.left)
+            is ModuleExpr.Choice -> expr.branches.flatMapTo(mutableSetOf(), ::refsOfExpr)
+            is ModuleExpr.BoundTo -> refsOfExpr(expr.left)
+            is ModuleExpr.Nodes,
+            is ModuleExpr.Unread -> emptySet()
+        }
 
     private fun invalidateCommitted(storePath: Path) {
         Files.deleteIfExists(storePath.resolve("committed.bin"))
