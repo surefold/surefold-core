@@ -2,7 +2,6 @@ package dev.surefold.app.compiler
 
 import dev.surefold.junit.Suite
 import dev.surefold.junit.shouldBe
-import dev.surefold.junit.shouldContain
 import dev.surefold.junit.withClue
 import java.io.File
 import java.nio.file.Files
@@ -14,208 +13,420 @@ import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSourceLocation
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
+import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
+import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
+import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.Services
+import org.jetbrains.kotlin.fir.FirSession
+import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
+import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
+import org.jetbrains.kotlin.fir.analysis.checkers.declaration.DeclarationCheckers
+import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
+import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
+import org.jetbrains.kotlin.fir.declarations.FirFile
+import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
+import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrarAdapter
 
 /**
- * Parity tests for [GraphFragment], [validateGraph], [siteOfIn], [declarationNameSite], and [SurefoldDiagnostics]
- * against real multi-file `kotlinc` output (spec 0325).
+ * Parity tests proving that per-file [FileGraphFacts] extracted from `Reader` and merged with [resolveExpr] produce the
+ * exact same diagnostics (severity, rendered message, file, line, column, count) as fresh multi-file `kotlinc`
+ * compilation (spec 0325).
+ *
+ * Every expected coordinate and message is written independently of `kotlinc`'s output.
  */
 object GraphFactsSuite : Suite() {
-    init {
-        test("missing dependency across files matches kotlinc severity, message, file, line, column, and count") {
-            val files =
-                mapOf(
-                    "app/App.kt" to MISSING_APP,
-                    "provider/Provider.kt" to MISSING_PROVIDER,
-                )
-            val compiled = compileFiles(files)
-            val reported = compiled.surefoldDiagnostics()
+    private val appSite = FactSite(file = "app/App.kt", line = 6, column = 35, startOffset = 120)
+    private val appOtherSite = FactSite(file = "app/App.kt", line = 7, column = 20, startOffset = 160)
 
-            withClue(compiled.output) {
-                compiled.succeeded shouldBe false
-                reported.size shouldBe 1
+    init {
+        test("a sound merged graph emits no findings across fresh and split per-file extraction") {
+            val files = mapOf("app/App.kt" to SOUND_APP, "provider/Provider.kt" to SOUND_PROVIDER)
+            val fresh = compileFiles(files)
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe true
+                fresh.surefoldDiagnostics() shouldBe emptyList()
             }
 
-            val diag = reported.single()
-            diag.severity shouldBe CompilerMessageSeverity.ERROR
-            diag.message shouldBe "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it"
-            diag.file?.endsWith("app/App.kt") shouldBe true
-            diag.line shouldBe 15
-            diag.column shouldBe 35
-
-            // Merged fragment built with the exact same site/root/reason inputs produces identical finding output.
-            val rootSite = FactSite(file = diag.file!!, line = 14, column = 1)
-            val needSite = FactSite(file = diag.file, line = diag.line, column = diag.column)
             val merged =
-                GraphFragment(provides = mapOf(ROOT to rootSite, PUMP to rootSite)) +
-                    GraphFragment(
-                        needs =
-                            listOf(
-                                FactNeed(by = ROOT, key = PUMP, at = rootSite),
-                                FactNeed(by = PUMP, key = MISSING, at = needSite),
-                            ),
-                    )
-            val findings = validateGraph(root = ROOT, rootSite = rootSite, fragment = merged)
-            findings.map { it.toComparable() } shouldBe listOf(diag.toComparable())
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/Provider.kt" to SOUND_PROVIDER),
+                    appSource = SOUND_APP,
+                )
+            merged.root.expr.containsRef("provider/pumpModule") shouldBe true
+            merged.findings shouldBe emptyList()
         }
 
-        test("duplicate provider across files matches kotlinc severity, message, file, line, column, and count") {
+        test("missing dependency across files matches fresh kotlinc and independent expectations") {
+            val files = mapOf("app/App.kt" to MISSING_APP, "provider/Provider.kt" to MISSING_PROVIDER)
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it",
+                        fileSuffix = "app/App.kt",
+                        line = 15,
+                        column = 35,
+                    ),
+                )
+
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe false
+                reported.map { it.normalize() } shouldBe expected
+            }
+
+            val merged =
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/Provider.kt" to MISSING_PROVIDER),
+                    appSource = MISSING_APP,
+                )
+            merged.root.expr.containsRef("provider/pumpModule") shouldBe true
+            merged.findings.map { it.normalize() } shouldBe expected
+        }
+
+        test("duplicate provider across files matches exact App.kt:15 wording, severity, location, and count") {
             val files =
                 mapOf(
                     "app/App.kt" to DUPLICATE_APP,
                     "provider/First.kt" to FIRST_PUMP,
                     "provider/Second.kt" to SECOND_PUMP,
                 )
-            val compiled = compileFiles(files)
-            val reported = compiled.surefoldDiagnostics()
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
 
-            withClue(compiled.output) {
-                compiled.succeeded shouldBe true
-                reported.size shouldBe 1
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_PREFIX}Pump is provided twice; this one wins over App.kt:15",
+                        fileSuffix = "app/App.kt",
+                        line = 15,
+                        column = 47,
+                    ),
+                )
+
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe true
+                reported.map { it.normalize() } shouldBe expected
             }
 
-            val diag = reported.single()
-            diag.severity shouldBe CompilerMessageSeverity.WARNING
-            diag.message shouldContain "Pump is provided twice; this one wins over"
-            diag.file?.endsWith("app/App.kt") shouldBe true
-            diag.line shouldBe 15
-            diag.column shouldBe 47
-
-            val rootSite = FactSite(file = diag.file!!, line = 10, column = 1)
-            val firstSite = FactSite(file = diag.file, line = 10, column = 20)
-            val winSite = FactSite(file = diag.file, line = diag.line, column = diag.column)
             val merged =
-                GraphFragment(
-                    provides = mapOf(ROOT to rootSite, PUMP to firstSite),
-                    needs = listOf(FactNeed(by = ROOT, key = PUMP, at = rootSite)),
-                ) + GraphFragment(provides = mapOf(PUMP to winSite))
-            val findings = validateGraph(root = ROOT, rootSite = rootSite, fragment = merged)
-            findings.size shouldBe 1
-            findings.single().severity.toCompilerSeverity() shouldBe diag.severity
-            findings.single().at.file shouldBe diag.file
-            findings.single().at.line shouldBe diag.line
-            findings.single().at.column shouldBe diag.column
-            findings.single().message shouldContain "Pump is provided twice; this one wins over"
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/First.kt" to FIRST_PUMP, "provider/Second.kt" to SECOND_PUMP),
+                    appSource = DUPLICATE_APP,
+                )
+            merged.root.expr.containsRef("provider/firstPump") shouldBe true
+            merged.root.expr.containsRef("provider/secondPump") shouldBe true
+            merged.findings.map { it.normalize() } shouldBe expected
         }
 
-        test("cycle across files matches kotlinc severity, message, file, line, column, and count") {
+        test("duplicate provider falls back to another when shadowed line is absent") {
+            val first = GraphFragment(provides = mapOf(PUMP to appSite))
+            val second = GraphFragment(provides = mapOf(PUMP to appOtherSite))
+            val anchored = (first + second.anchor(appSite)).copy(shadows = listOf(FactShadow(PUMP, null, appOtherSite)))
+
+            validateGraph(PUMP, appSite, anchored) shouldBe
+                listOf(
+                    GraphFinding.of(
+                        kind = FindingKind.DUPLICATE,
+                        detail = "Pump is provided twice; this one wins over another",
+                        at = appOtherSite,
+                    ),
+                )
+        }
+
+        test("overriding forgives merge collisions while preserving earlier shadows") {
+            val a = GraphFragment(provides = mapOf(PUMP to appSite))
+            val b = GraphFragment(provides = mapOf(PUMP to appOtherSite))
+            validateGraph(PUMP, appSite, a.overriding(b)) shouldBe emptyList()
+
             val files =
                 mapOf(
-                    "app/App.kt" to CYCLE_APP,
-                    "provider/Cycle.kt" to CYCLE_PROVIDERS,
+                    "app/App.kt" to OVERRIDING_APP,
+                    "provider/First.kt" to FIRST_PUMP,
+                    "provider/Second.kt" to SECOND_PUMP,
                 )
-            val compiled = compileFiles(files)
-            val reported = compiled.surefoldDiagnostics()
-
-            withClue(compiled.output) {
-                compiled.succeeded shouldBe false
-                reported.size shouldBe 1
+            val fresh = compileFiles(files)
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe true
+                fresh.surefoldDiagnostics() shouldBe emptyList()
             }
-
-            val diag = reported.single()
-            diag.severity shouldBe CompilerMessageSeverity.ERROR
-            diag.message shouldContain "${SUREFOLD_APP_PREFIX}cycle "
-            diag.file?.endsWith("app/App.kt") shouldBe true
-            diag.line shouldBe 15
-            diag.column shouldBe 35
-
-            val rootSite = FactSite(file = diag.file!!, line = 14, column = 1)
-            val aSite = FactSite(file = diag.file, line = diag.line, column = diag.column)
             val merged =
-                GraphFragment(
-                    provides = mapOf(ROOT to rootSite, ALPHA to aSite, BETA to aSite),
-                    needs = listOf(FactNeed(ALPHA, BETA, aSite), FactNeed(BETA, ALPHA, aSite)),
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/First.kt" to FIRST_PUMP, "provider/Second.kt" to SECOND_PUMP),
+                    appSource = OVERRIDING_APP,
                 )
-            val findings = validateGraph(root = ROOT, rootSite = rootSite, fragment = merged)
-            findings.size shouldBe 1
-            findings.single().severity.toCompilerSeverity() shouldBe diag.severity
-            findings.single().at.file shouldBe diag.file
-            findings.single().at.line shouldBe diag.line
-            findings.single().at.column shouldBe diag.column
-            findings.single().message shouldBe "${SUREFOLD_APP_PREFIX}cycle Alpha -> Beta -> Alpha"
+            merged.findings shouldBe emptyList()
         }
 
-        test("unreachable binding across files matches kotlinc severity, message, file, line, column, and count") {
+        test("choice branches treat shared keys as alternatives without duplicate or false cycle findings") {
+            val branchA =
+                GraphFragment(
+                    provides = mapOf(PUMP to appSite),
+                    needs = listOf(FactNeed(PUMP, PUMP, appSite)),
+                )
+            val branchB = GraphFragment(provides = mapOf(PUMP to appOtherSite))
+            validateGraph(PUMP, appSite, branchA.or(branchB)) shouldBe emptyList()
+
             val files =
                 mapOf(
-                    "app/App.kt" to UNREACHABLE_APP,
-                    "provider/Parts.kt" to UNREACHABLE_PARTS,
+                    "app/App.kt" to CHOICE_APP,
+                    "provider/First.kt" to FIRST_PUMP,
+                    "provider/Second.kt" to SECOND_PUMP,
                 )
-            val compiled = compileFiles(files)
-            val reported = compiled.surefoldDiagnostics()
-
-            withClue(compiled.output) {
-                compiled.succeeded shouldBe true
-                reported.size shouldBe 1
+            val fresh = compileFiles(files)
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe true
+                fresh.surefoldDiagnostics() shouldBe emptyList()
             }
-
-            val diag = reported.single()
-            diag.severity shouldBe CompilerMessageSeverity.WARNING
-            diag.message shouldBe "${SUREFOLD_APP_PREFIX}nothing reaches Spare, and it is built on every start"
-            diag.file?.endsWith("app/App.kt") shouldBe true
-            diag.line shouldBe 14
-            diag.column shouldBe 35
-
-            val rootSite = FactSite(file = diag.file!!, line = 10, column = 1)
-            val spareSite = FactSite(file = diag.file, line = diag.line, column = diag.column)
             val merged =
-                GraphFragment(
-                    provides = mapOf(ROOT to rootSite, SPARE to spareSite),
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/First.kt" to FIRST_PUMP, "provider/Second.kt" to SECOND_PUMP),
+                    appSource = CHOICE_APP,
                 )
-            val findings = validateGraph(root = ROOT, rootSite = rootSite, fragment = merged)
-            findings.map { it.toComparable() } shouldBe listOf(diag.toComparable())
+            merged.findings shouldBe emptyList()
         }
 
-        test("genuine unread graph from precompiled provider reports on DECLARATION_NAME past KDoc") {
+        test("cycle across files matches fresh kotlinc and is suppressed when a key is missing") {
+            val files = mapOf("app/App.kt" to CYCLE_APP, "provider/Cycle.kt" to CYCLE_PROVIDERS)
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}cycle Alpha -> Beta -> Alpha",
+                        fileSuffix = "app/App.kt",
+                        line = 15,
+                        column = 35,
+                    ),
+                )
+
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe false
+                reported.map { it.normalize() } shouldBe expected
+            }
+
+            val merged =
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/Cycle.kt" to CYCLE_PROVIDERS),
+                    appSource = CYCLE_APP,
+                )
+            merged.root.expr.containsRef("provider/cycleModule") shouldBe true
+            merged.findings.map { it.normalize() } shouldBe expected
+
+            val missingAndCyclic =
+                merged.resolved.copy(needs = merged.resolved.needs + FactNeed(MISSING, BETA, appOtherSite))
+            validateGraph(ROOT, merged.root.rootSite, missingAndCyclic).map { it.kind } shouldBe
+                listOf(FindingKind.MISSING)
+        }
+
+        test("unreachable binding across files matches fresh kotlinc, reports subtree tops, and ignores absent root") {
+            val files = mapOf("app/App.kt" to UNREACHABLE_APP, "provider/Parts.kt" to UNREACHABLE_PARTS)
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_PREFIX}nothing reaches Spare, and it is built on every start",
+                        fileSuffix = "app/App.kt",
+                        line = 14,
+                        column = 35,
+                    ),
+                )
+
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe true
+                reported.map { it.normalize() } shouldBe expected
+            }
+
+            val merged =
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/Parts.kt" to UNREACHABLE_PARTS),
+                    appSource = UNREACHABLE_APP,
+                )
+            merged.root.expr.containsRef("provider/parts") shouldBe true
+            merged.findings.map { it.normalize() } shouldBe expected
+
+            val withSubtree =
+                GraphFragment(
+                    provides = mapOf(ROOT to appSite, "app.Audit" to appOtherSite, "app.Log" to appOtherSite),
+                    needs = listOf(FactNeed("app.Log", "app.Audit", appOtherSite)),
+                )
+            validateGraph(ROOT, appSite, withSubtree) shouldBe
+                listOf(
+                    GraphFinding.of(
+                        kind = FindingKind.UNREACHABLE,
+                        detail = "nothing reaches Audit, and it is built on every start",
+                        at = appOtherSite,
+                    ),
+                )
+            validateGraph("app.MissingRoot", appSite, withSubtree) shouldBe emptyList()
+        }
+
+        test("genuine unread graph from precompiled provider matches DECLARATION_NAME past KDoc without harvesting") {
             val compiled = compileWithPrecompiledProvider(providerSource = PRECOMPILED_PROVIDER, appSource = UNREAD_APP)
             val reported = compiled.surefoldDiagnostics()
 
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_UNREAD_PREFIX}provider/pump, which has no source here",
+                        fileSuffix = "app/App.kt",
+                        // Line 12 is `internal class Demo`: light-tree FIR DECLARATION_NAME points to `class` (col 10).
+                        line = 12,
+                        column = 10,
+                    ),
+                )
+
             withClue(compiled.output) {
                 compiled.succeeded shouldBe true
-                reported.size shouldBe 1
+                reported.map { it.normalize() } shouldBe expected
             }
 
-            val diag = reported.single()
-            diag.severity shouldBe CompilerMessageSeverity.WARNING
-            diag.message shouldContain SUREFOLD_APP_UNREAD_PREFIX
-            diag.message shouldContain "provider/pump"
-            diag.file?.endsWith("app/App.kt") shouldBe true
-            // Line 12 is `internal class Demo`: light-tree FIR DECLARATION_NAME points to `class` (col 10).
-            diag.line shouldBe 12
-            diag.column shouldBe 10
-
-            val rootSite = FactSite(file = diag.file!!, line = 12, column = 1)
-            val nameSite = FactSite(file = diag.file, line = 12, column = 10)
-            val reason = diag.message.removePrefix(SUREFOLD_APP_UNREAD_PREFIX)
+            // Omit providerFacts to simulate a genuinely unread precompiled dependency.
+            val appFacts =
+                extractFactsWithPrecompiledProvider(
+                        providerFiles = mapOf("provider/Provider.kt" to PRECOMPILED_PROVIDER),
+                        appSource = UNREAD_APP,
+                    )
+                    .appFacts
+            val root = appFacts.roots.single()
+            root.expr.containsRef("provider/pump") shouldBe true
+            val resolved = resolveExpr(root.expr, appFacts.declarations, appFacts.file)
             val findings =
                 validateGraph(
-                    root = ROOT,
-                    rootSite = rootSite,
-                    fragment = null,
-                    unreadReason = reason,
-                    unreadSite = nameSite,
+                    root = root.rootKey,
+                    rootSite = root.rootSite,
+                    fragment = resolved,
+                    unreadSite = root.unreadSite,
                 )
-            findings.map { it.toComparable() } shouldBe listOf(diag.toComparable())
+            findings.map { it.normalize() } shouldBe expected
         }
 
-        test("repeated identical missing need sites deduplicate to one finding while distinct sites stay separate") {
-            val rootSite = FactSite("app/App.kt", line = 1, column = 1)
-            val siteA = FactSite("app/App.kt", line = 5, column = 10)
-            val siteB = FactSite("app/App.kt", line = 6, column = 12)
-            val fragment =
-                GraphFragment(
-                    provides = mapOf(ROOT to rootSite, PUMP to rootSite),
-                    needs =
-                        listOf(
-                            FactNeed(by = ROOT, key = PUMP, at = rootSite),
-                            FactNeed(by = PUMP, key = MISSING, at = siteA),
-                            FactNeed(by = PUMP, key = MISSING, at = siteA),
-                            FactNeed(by = PUMP, key = MISSING, at = siteB),
-                        ),
+        test(
+            "repeated identical missing need sites from real multi-file FIR deduplicate while distinct stay separate",
+        ) {
+            val files = mapOf("app/App.kt" to REPEATED_APP, "provider/Provider.kt" to MISSING_PROVIDER)
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it",
+                        fileSuffix = "app/App.kt",
+                        line = 16,
+                        column = 46,
+                    ),
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.ERROR,
+                        message = "${SUREFOLD_APP_PREFIX}Pump needs Missing, and nothing builds it",
+                        fileSuffix = "app/App.kt",
+                        line = 16,
+                        column = 62,
+                    ),
                 )
-            val findings = validateGraph(root = ROOT, rootSite = rootSite, fragment = fragment)
-            findings.size shouldBe 2
-            findings.map { it.at } shouldBe listOf(siteA, siteB)
+
+            val merged =
+                extractAndValidateSplit(
+                    providerFiles = mapOf("provider/Provider.kt" to MISSING_PROVIDER),
+                    appSource = REPEATED_APP,
+                )
+            withClue("fresh=${fresh.output}\nmerged=${merged.findings.map { it.normalize() }}") {
+                fresh.succeeded shouldBe false
+                reported.map { it.normalize() } shouldBe expected
+                merged.findings.map { it.normalize() } shouldBe expected
+            }
+        }
+
+        test("genuine unread graph ignores keyword inside annotation string before object") {
+            val compiled =
+                compileWithPrecompiledProvider(
+                    providerSource = PRECOMPILED_PROVIDER,
+                    appSource = ANNOTATED_UNREAD_APP,
+                )
+            val reported = compiled.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_UNREAD_PREFIX}provider/pump, which has no source here",
+                        fileSuffix = "app/App.kt",
+                        // Line 12 is `internal object Demo`: must skip `@Deprecated("class")` on line 11.
+                        line = 12,
+                        column = 10,
+                    ),
+                )
+
+            withClue(compiled.output) {
+                compiled.succeeded shouldBe true
+                reported.map { it.normalize() } shouldBe expected
+            }
+
+            val appFacts =
+                extractFactsWithPrecompiledProvider(
+                        providerFiles = mapOf("provider/Provider.kt" to PRECOMPILED_PROVIDER),
+                        appSource = ANNOTATED_UNREAD_APP,
+                    )
+                    .appFacts
+            val root = appFacts.roots.single()
+            root.expr.containsRef("provider/pump") shouldBe true
+            val resolved = resolveExpr(root.expr, appFacts.declarations, appFacts.file)
+            validateGraph(
+                    root = root.rootKey,
+                    rootSite = root.rootSite,
+                    fragment = resolved,
+                    unreadSite = root.unreadSite,
+                )
+                .map { it.normalize() } shouldBe expected
+        }
+
+        test("top-level Module function matches fresh kotlinc unread diagnostic identically") {
+            val files = mapOf("app/App.kt" to FUNCTION_APP, "provider/Provider.kt" to FUNCTION_PROVIDER)
+            val fresh = compileFiles(files)
+            val reported = fresh.surefoldDiagnostics()
+
+            val expected =
+                listOf(
+                    ExpectedDiagnostic(
+                        severity = CompilerMessageSeverity.WARNING,
+                        message = "${SUREFOLD_APP_UNREAD_PREFIX}provider/pumpModule, which is not a surefold factory",
+                        fileSuffix = "app/App.kt",
+                        line = 14,
+                        column = 10,
+                    ),
+                )
+
+            withClue(fresh.output) {
+                fresh.succeeded shouldBe true
+                reported.map { it.normalize() } shouldBe expected
+            }
+
+            val split =
+                extractFactsWithPrecompiledProvider(
+                    providerFiles = mapOf("provider/Provider.kt" to FUNCTION_PROVIDER),
+                    appSource = FUNCTION_APP,
+                )
+            val providerDecls = split.providerFacts.values.flatMap { it.declarations.keys }
+            providerDecls shouldBe listOf("provider/pumpModule")
+            val root = split.appFacts.roots.single()
+            val resolved = resolveExpr(root.expr, split.appFacts.declarations, split.appFacts.file)
+            validateGraph(
+                    root = root.rootKey,
+                    rootSite = root.rootSite,
+                    fragment = resolved,
+                    unreadSite = root.unreadSite,
+                )
+                .map { it.normalize() } shouldBe expected
         }
 
         test("FindingKind severity table matches SurefoldDiagnostics severities") {
@@ -243,14 +454,12 @@ object GraphFactsSuite : Suite() {
 private const val ROOT = "app.Root"
 private const val PUMP = "app.Pump"
 private const val MISSING = "app.Missing"
-private const val SPARE = "app.Spare"
-private const val ALPHA = "app.Alpha"
 private const val BETA = "app.Beta"
 
-private data class ComparableDiagnostic(
+private data class ExpectedDiagnostic(
     val severity: CompilerMessageSeverity,
     val message: String,
-    val file: String?,
+    val fileSuffix: String,
     val line: Int?,
     val column: Int?,
 )
@@ -261,14 +470,224 @@ private fun FindingSeverity.toCompilerSeverity(): CompilerMessageSeverity =
         FindingSeverity.WARNING -> CompilerMessageSeverity.WARNING
     }
 
-private fun CompilerDiagnostic.toComparable() = ComparableDiagnostic(severity, message, file, line, column)
+private fun String?.suffixOf(): String =
+    this?.replace('\\', '/')?.let { path ->
+        listOf("app/App.kt", "provider/").firstNotNullOfOrNull { marker ->
+            val index = path.indexOf(marker)
+            if (index >= 0) path.substring(index) else null
+        } ?: path.substringAfterLast('/')
+    } ?: "unknown"
 
-private fun GraphFinding.toComparable() =
-    ComparableDiagnostic(severity.toCompilerSeverity(), message, at.file, at.line, at.column)
+private fun CompilerDiagnostic.normalize() = ExpectedDiagnostic(severity, message, file.suffixOf(), line, column)
+
+private fun GraphFinding.normalize() =
+    ExpectedDiagnostic(severity.toCompilerSeverity(), message, at.file.suffixOf(), at.line, at.column)
 
 private fun Compiled.surefoldDiagnostics(): List<CompilerDiagnostic> = diagnostics.filter {
     (it.severity == CompilerMessageSeverity.ERROR || it.severity == CompilerMessageSeverity.WARNING) &&
         it.message.startsWith(SUREFOLD_APP_PREFIX)
+}
+
+private fun ModuleExpr.containsRef(callableId: String): Boolean =
+    when (this) {
+        is ModuleExpr.Ref -> this.callableId == callableId
+        is ModuleExpr.Plus -> left.containsRef(callableId) || right.containsRef(callableId)
+        is ModuleExpr.Overriding -> left.containsRef(callableId) || right.containsRef(callableId)
+        is ModuleExpr.OverridingConfig -> left.containsRef(callableId)
+        is ModuleExpr.Choice -> branches.any { it.containsRef(callableId) }
+        is ModuleExpr.BoundTo -> left.containsRef(callableId)
+        is ModuleExpr.Nodes,
+        is ModuleExpr.Unread -> false
+    }
+
+private data class SplitResult(
+    val root: AppRoot,
+    val resolved: GraphFragment,
+    val findings: List<GraphFinding>,
+)
+
+private data class ExtractedSplit(
+    val providerFacts: Map<String, FileGraphFacts>,
+    val appFacts: FileGraphFacts,
+)
+
+private fun extractAndValidateSplit(providerFiles: Map<String, String>, appSource: String): SplitResult {
+    val split = extractFactsWithPrecompiledProvider(providerFiles, appSource)
+    val declarations = buildMap {
+        split.providerFacts.values.forEach { putAll(it.declarations) }
+        putAll(split.appFacts.declarations)
+    }
+    val root = split.appFacts.roots.single()
+    val resolved = resolveExpr(root.expr, declarations, split.appFacts.file)
+    val findings =
+        validateGraph(
+            root = root.rootKey,
+            rootSite = root.rootSite,
+            fragment = resolved,
+            unreadSite = root.unreadSite,
+        )
+    return SplitResult(root, resolved, findings)
+}
+
+private fun extractFactsWithPrecompiledProvider(
+    providerFiles: Map<String, String>,
+    appSource: String,
+): ExtractedSplit {
+    val dir = createTempDirectory("surefold-app-facts-split")
+    try {
+        val baseClasspath = System.getProperty("java.class.path")
+        val typesFile =
+            dir.resolve("types/Types.kt").apply {
+                parent?.let(Files::createDirectories)
+                writeText(
+                    """
+                    package app
+                    class Root
+                    class Pump(val label: String = "")
+                    class Missing
+                    class Spare
+                    class Alpha
+                    class Beta
+                    """
+                        .trimIndent(),
+                )
+            }
+        val typesOut = dir.resolve("types-out").apply { Files.createDirectories(this) }
+        val typesCollector = CollectingMessages()
+        val typesExit =
+            K2JVMCompiler()
+                .exec(
+                    typesCollector,
+                    Services.EMPTY,
+                    K2JVMCompilerArguments().apply {
+                        freeArgs = listOf(typesFile.toString())
+                        destination = typesOut.toString()
+                        classpath = baseClasspath
+                        noStdlib = true
+                        noReflect = true
+                        jvmTarget = "25"
+                    },
+                )
+        check(typesExit == ExitCode.OK) {
+            "types failed to compile:\n${typesCollector.messages.joinToString("\n")}"
+        }
+        val providerPaths = providerFiles.map { (name, source) ->
+            dir.resolve(name).apply {
+                parent?.let(Files::createDirectories)
+                writeText(source)
+            }
+        }
+        val providerOut = dir.resolve("provider-out").apply { Files.createDirectories(this) }
+        val providerFacts = mutableMapOf<String, FileGraphFacts>()
+        val providerCollector = CollectingMessages()
+        val providerExit =
+            runWithFactsCapture(
+                sourcePaths = providerPaths.map { it.toString() },
+                destination = providerOut.toString(),
+                classpath = "$typesOut${File.pathSeparator}$baseClasspath",
+                collector = providerCollector,
+            ) { facts ->
+                providerFacts[facts.file] = facts
+            }
+        check(providerExit == ExitCode.OK) {
+            "provider failed to compile:\n${providerCollector.messages.joinToString("\n")}"
+        }
+
+        val appFile =
+            dir.resolve("app/App.kt").apply {
+                parent?.let(Files::createDirectories)
+                writeText(appSource)
+            }
+        val appFactsList = mutableListOf<FileGraphFacts>()
+        val appCollector = CollectingMessages()
+        runWithFactsCapture(
+            sourcePaths = listOf(appFile.toString()),
+            destination = dir.resolve("app-out").toString(),
+            classpath = "$providerOut${File.pathSeparator}$baseClasspath",
+            collector = appCollector,
+        ) { facts ->
+            appFactsList += facts
+        }
+        return ExtractedSplit(providerFacts, appFactsList.single())
+    } finally {
+        dir.toFile().deleteRecursively()
+    }
+}
+
+@OptIn(ExperimentalCompilerApi::class)
+private fun runWithFactsCapture(
+    sourcePaths: List<String>,
+    destination: String,
+    classpath: String,
+    collector: MessageCollector,
+    onFacts: (FileGraphFacts) -> Unit,
+): ExitCode {
+    val previous = FactCaptureRegistrar.sink.get()
+    FactCaptureRegistrar.sink.set(onFacts)
+    return try {
+        val args =
+            K2JVMCompilerArguments().apply {
+                freeArgs = sourcePaths
+                this.destination = destination
+                this.classpath = classpath
+                noStdlib = true
+                noReflect = true
+                jvmTarget = "25"
+            }
+        val registrarDir = createTempDirectory("surefold-facts-registrar")
+        try {
+            val serviceFile =
+                registrarDir.resolve("META-INF/services/${CompilerPluginRegistrar::class.java.name}").apply {
+                    parent?.let(Files::createDirectories)
+                    writeText(FactCaptureRegistrar::class.java.name)
+                }
+            check(Files.exists(serviceFile))
+            args.pluginClasspaths = arrayOf(registrarDir.toString())
+            K2JVMCompiler().exec(collector, Services.EMPTY, args)
+        } finally {
+            registrarDir.toFile().deleteRecursively()
+        }
+    } finally {
+        FactCaptureRegistrar.sink.set(previous)
+    }
+}
+
+@OptIn(ExperimentalCompilerApi::class)
+internal class FactCaptureRegistrar : CompilerPluginRegistrar() {
+    override val pluginId: String = "dev.surefold.app.test.facts"
+    override val supportsK2: Boolean = true
+
+    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+        val sink = sink.get() ?: return
+        FirExtensionRegistrarAdapter.registerExtension(
+            object : FirExtensionRegistrar() {
+                override fun ExtensionRegistrarContext.configurePlugin() {
+                    +{ session: FirSession ->
+                        object : FirAdditionalCheckersExtension(session) {
+                            override val declarationCheckers: DeclarationCheckers =
+                                object : DeclarationCheckers() {
+                                    override val fileCheckers: Set<FirFileChecker> =
+                                        setOf(
+                                            object : FirFileChecker(MppCheckerKind.Common) {
+                                                context(
+                                                context: CheckerContext,
+                                                reporter: org.jetbrains.kotlin.diagnostics.DiagnosticReporter)
+                                                override fun check(declaration: FirFile) {
+                                                    sink(extractFileFacts(declaration))
+                                                }
+                                            },
+                                        )
+                                }
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    companion object {
+        val sink = ThreadLocal<((FileGraphFacts) -> Unit)?>()
+    }
 }
 
 private fun compileWithPrecompiledProvider(providerSource: String, appSource: String): Compiled {
@@ -348,6 +767,36 @@ private class CollectingMessages : MessageCollector {
     }
 }
 
+private const val SOUND_PROVIDER =
+    """
+package provider
+
+import app.Pump
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+val pumpModule: Module = single<Pump> { Pump() }
+"""
+
+private const val SOUND_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.pumpModule
+
+class Root
+class Pump
+
+internal object Demo : SurefoldApp<Root>() {
+    override val module: Module = pumpModule + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
 private const val MISSING_PROVIDER =
     """
 package provider
@@ -376,6 +825,27 @@ class Missing
 
 internal object Demo : SurefoldApp<Root>() {
     override val module: Module = pumpModule + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val REPEATED_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.pumpModule
+
+class Root
+class Pump
+class Missing
+
+internal object Demo : SurefoldApp<Root>() {
+    private val flag = true
+    override val module: Module = (if (flag) pumpModule else pumpModule) + single { _: Pump -> Root() }
     override fun AppScope.run(root: Root) = Unit
 }
 """
@@ -418,6 +888,48 @@ class Pump(val label: String)
 
 internal object Demo : SurefoldApp<Root>() {
     override val module: Module = firstPump + secondPump + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val OVERRIDING_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.overriding
+import dev.surefold.app.single
+import provider.firstPump
+import provider.secondPump
+
+class Root
+class Pump(val label: String)
+
+internal object Demo : SurefoldApp<Root>() {
+    override val module: Module = firstPump.overriding(secondPump) + single { _: Pump -> Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val CHOICE_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.firstPump
+import provider.secondPump
+
+class Root
+class Pump(val label: String)
+
+internal object Demo : SurefoldApp<Root>() {
+    private val flag = true
+    override val module: Module = (if (flag) firstPump else secondPump) + single { _: Pump -> Root() }
     override fun AppScope.run(root: Root) = Unit
 }
 """
@@ -511,6 +1023,56 @@ import provider.pump
 /** Mentioning Demo in KDoc must not fool DECLARATION_NAME site matching. */
 internal class Demo : SurefoldApp<Root>() {
     override val module: Module = pump + single<Root> { Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val ANNOTATED_UNREAD_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.Root
+import provider.pump
+
+@Deprecated("class")
+internal object Demo : SurefoldApp<Root>() {
+    override val module: Module = pump + single<Root> { Root() }
+    override fun AppScope.run(root: Root) = Unit
+}
+"""
+
+private const val FUNCTION_PROVIDER =
+    """
+package provider
+
+import app.Missing
+import app.Pump
+import dev.surefold.app.Module
+import dev.surefold.app.single
+
+fun pumpModule(): Module = single { _: Missing -> Pump() }
+"""
+
+private const val FUNCTION_APP =
+    """
+package app
+
+import dev.surefold.app.AppScope
+import dev.surefold.app.Module
+import dev.surefold.app.SurefoldApp
+import dev.surefold.app.single
+import provider.pumpModule
+
+class Root
+class Pump
+class Missing
+
+internal object Demo : SurefoldApp<Root>() {
+    override val module: Module = pumpModule() + single { _: Pump -> Root() }
     override fun AppScope.run(root: Root) = Unit
 }
 """

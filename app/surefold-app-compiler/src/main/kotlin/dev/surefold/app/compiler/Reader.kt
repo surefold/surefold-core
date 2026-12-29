@@ -19,6 +19,7 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.symbols.lazyResolveToPhase
 import org.jetbrains.kotlin.fir.types.FirTypeProjectionWithVariance
+import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
@@ -385,3 +386,164 @@ private const val MIGRATED = "$APP.Migrated"
 private const val OPENFEATURE_CLIENT = "dev.openfeature.sdk.Client"
 private const val JOBS_WORKER = "dev.surefold.jobs.JobWorker"
 private const val JOBS_SETTINGS = "dev.surefold.jobs.JobSettings"
+
+private val MODULE_CLASS_ID = ClassId(FqName(APP), Name.identifier("Module"))
+private val SUREFOLD_APP_CLASS_ID = ClassId(FqName(APP), Name.identifier("SurefoldApp"))
+private val MODULE_PROP_NAME = Name.identifier("module")
+
+/**
+ * Extract per-file [FileGraphFacts] (top-level `Module` properties/functions and `SurefoldApp` roots) without reading
+ * across file boundaries (spec 0325).
+ */
+@OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
+internal fun extractFileFacts(file: FirFile): FileGraphFacts {
+    val path = filePath(file) ?: "unknown"
+    val sites = mutableMapOf<Int, KtSourceElement>()
+    val declarations = linkedMapOf<String, ModuleDecl>()
+    val roots = mutableListOf<AppRoot>()
+
+    for (declaration in file.declarations) {
+        extractModuleDecl(declaration, file, path, sites)?.let { declarations[it.callableId] = it }
+        extractAppRoot(declaration, file, path, sites)?.let { roots += it }
+    }
+
+    return FileGraphFacts(file = path, declarations = declarations, roots = roots)
+}
+
+private fun extractModuleDecl(
+    declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
+    file: FirFile,
+    path: String,
+    sites: MutableMap<Int, KtSourceElement>,
+): ModuleDecl? =
+    when (declaration) {
+        is org.jetbrains.kotlin.fir.declarations.FirProperty ->
+            declaration.initializer
+                ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
+                ?.let { init ->
+                    val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
+                    val id = declaration.symbol.callableId.toString()
+                    ModuleDecl(id, readExpr(init, file, sites), at)
+                }
+
+        is org.jetbrains.kotlin.fir.declarations.FirNamedFunction ->
+            declaration.body
+                ?.singleExpression()
+                ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
+                ?.let { body ->
+                    val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
+                    val id = declaration.symbol.callableId.toString()
+                    ModuleDecl(id, readExpr(body, file, sites), at)
+                }
+
+        else -> null
+    }
+
+@OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
+private fun extractAppRoot(
+    declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
+    file: FirFile,
+    path: String,
+    sites: MutableMap<Int, KtSourceElement>,
+): AppRoot? {
+    if (declaration !is org.jetbrains.kotlin.fir.declarations.FirClass) return null
+    if (declaration.superTypeRefs.none { it.coneType.classId == SUREFOLD_APP_CLASS_ID }) return null
+    val rootSite = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
+    val unreadSite = declarationNameSite(declaration, file) ?: rootSite
+    val init =
+        declaration.declarations
+            .filterIsInstance<org.jetbrains.kotlin.fir.declarations.FirProperty>()
+            .firstOrNull { it.name == MODULE_PROP_NAME }
+            ?.initializer
+    val expr =
+        if (init != null) {
+            readExpr(init, file, sites)
+        } else {
+            ModuleExpr.Unread("a shape it does not know", rootSite)
+        }
+    return AppRoot(declaration.symbol.classId.asFqNameString(), declaration.rootKey(), rootSite, unreadSite, expr)
+}
+
+private fun readExpr(
+    expression: FirExpression,
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement>,
+): ModuleExpr {
+    val fallback = siteOfIn(expression.source, file, sites) ?: FactSite(filePath(file) ?: "unknown")
+    return when (expression) {
+        is FirFunctionCall -> readCallExpr(expression, file, sites, fallback)
+
+        is FirPropertyAccessExpression -> {
+            val symbol = expression.symbol()
+            if (symbol == null) {
+                ModuleExpr.Unread("a reference that did not resolve", fallback)
+            } else {
+                ModuleExpr.Ref(symbol.callableId.toString(), fallback)
+            }
+        }
+
+        is FirWhenExpression -> {
+            val branches =
+                expression.branches.map { branch ->
+                    val result =
+                        branch.result.singleExpression()
+                            ?: return ModuleExpr.Unread("a branch of several statements", fallback)
+                    readExpr(result, file, sites)
+                }
+            ModuleExpr.Choice(branches)
+        }
+
+        is FirTypeOperatorCall ->
+            expression.arguments.singleOrNull()?.let { readExpr(it, file, sites) }
+                ?: ModuleExpr.Unread("a cast of no one thing", fallback)
+
+        else -> ModuleExpr.Unread(expression::class.simpleName ?: "an expression", fallback)
+    }
+}
+
+private fun readCallExpr(
+    call: FirFunctionCall,
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement>,
+    fallback: FactSite,
+): ModuleExpr {
+    val symbol =
+        call.calleeReference.toResolvedCallableSymbol()
+            ?: return ModuleExpr.Unread("a call that did not resolve", fallback)
+    val called = symbol.callableId ?: return ModuleExpr.Unread("a call that did not resolve", fallback)
+    val arguments =
+        call.typeArguments.map { projection ->
+            (projection as? FirTypeProjectionWithVariance)?.typeRef?.coneType?.let(::keyOf)
+                ?: return ModuleExpr.Unread("a type argument of $called", fallback)
+        }
+
+    factory(called, arguments, call.source)?.let { graph ->
+        return ModuleExpr.Nodes(graph.toFragment { siteOfIn(it, file, sites) })
+    }
+
+    return readCombinatorExpr(call, called, arguments, file, sites, fallback)
+        ?: ModuleExpr.Unread("$called, which is not a surefold factory", fallback)
+}
+
+private fun readCombinatorExpr(
+    call: FirFunctionCall,
+    called: CallableId,
+    arguments: List<String>,
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement>,
+    fallback: FactSite,
+): ModuleExpr? {
+    val left = { call.explicitReceiver?.let { readExpr(it, file, sites) } }
+    val right = {
+        call.arguments.singleOrNull()?.let { readExpr(it, file, sites) }
+            ?: ModuleExpr.Unread("a merge of no one thing", fallback)
+    }
+    return when (called) {
+        PLUS -> left()?.let { ModuleExpr.Plus(it, right()) }
+        OVERRIDING -> left()?.let { ModuleExpr.Overriding(it, right()) }
+        OVERRIDING_CONFIG -> left()?.let { ModuleExpr.OverridingConfig(it, fallback) }
+        BOUND_TO -> arguments.singleOrNull()?.let { key -> left()?.let { ModuleExpr.BoundTo(it, key) } }
+        PROBE -> left()
+        else -> null
+    }
+}

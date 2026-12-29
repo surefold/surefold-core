@@ -143,6 +143,20 @@ internal data class GraphFragment(
                 )
         }
 
+    /** Keys this and [other] collide on where at least one came out of a choice. */
+    fun ambiguous(other: GraphFragment): String? =
+        provides.keys.intersect(other.provides.keys).firstOrNull { it in alternatives || it in other.alternatives }
+
+    /** Re-key this fragment under [key], matching `Module.boundTo`. */
+    fun keyedAs(key: String): GraphFragment =
+        GraphFragment(
+            provides = mapOf(key to provides.values.singleOrNull()),
+            needs = needs.map { FactNeed(it.key, key, it.at) },
+            shadows = shadows,
+            alternatives = if (alternatives.isEmpty()) emptySet() else setOf(key),
+            unread = unread,
+        )
+
     /** What nothing in this fragment provides. */
     fun missing(): List<FactNeed> = needs.filterNot { it.key in provides || it.key in RUNTIME_PROVIDED }
 
@@ -243,3 +257,117 @@ private tailrec fun reached(edges: Map<String, List<String>>, found: Set<String>
 
 /** What a started graph hands its nodes without any module providing it; `surefold-app` says the same. */
 internal val RUNTIME_PROVIDED: Set<String> = setOf("dev.surefold.app.HealthRegistry")
+
+/** Serializable per-file module expression extracted from `Reader` without crossing file boundaries (spec 0325). */
+internal sealed interface ModuleExpr {
+    data class Nodes(val fragment: GraphFragment) : ModuleExpr
+
+    data class Ref(val callableId: String, val at: FactSite) : ModuleExpr
+
+    data class Plus(val left: ModuleExpr, val right: ModuleExpr) : ModuleExpr
+
+    data class Overriding(val left: ModuleExpr, val right: ModuleExpr) : ModuleExpr
+
+    data class OverridingConfig(val left: ModuleExpr, val at: FactSite) : ModuleExpr
+
+    data class Choice(val branches: List<ModuleExpr>) : ModuleExpr
+
+    data class BoundTo(val left: ModuleExpr, val key: String) : ModuleExpr
+
+    data class Unread(val reason: String, val at: FactSite) : ModuleExpr
+}
+
+/** One top-level `Module` property or function declaration captured from a single source file. */
+internal data class ModuleDecl(val callableId: String, val expr: ModuleExpr, val at: FactSite)
+
+/** One `SurefoldApp` root captured from a single source file with its exact `rootSite` and `unreadSite`. */
+internal data class AppRoot(
+    val name: String,
+    val rootKey: String?,
+    val rootSite: FactSite,
+    val unreadSite: FactSite,
+    val expr: ModuleExpr,
+)
+
+/** Per-file graph facts captured during analysis without reading across file boundaries (spec 0325). */
+internal data class FileGraphFacts(
+    val file: String,
+    val declarations: Map<String, ModuleDecl>,
+    val roots: List<AppRoot>,
+)
+
+/**
+ * Resolve a per-file [ModuleExpr] against merged [declarations] using the exact same `plus`, `overriding`, `or`,
+ * `boundTo`, `ambiguous`, and cross-file anchoring rules as `Reader.kt`.
+ */
+internal fun resolveExpr(
+    expr: ModuleExpr,
+    declarations: Map<String, ModuleDecl>,
+    currentFile: String,
+    anchor: FactSite? = null,
+    seen: Set<String> = emptySet(),
+): GraphFragment =
+    when (expr) {
+        is ModuleExpr.Nodes -> if (anchor != null) expr.fragment.anchor(anchor) else expr.fragment
+
+        is ModuleExpr.Unread -> GraphFragment(unread = expr.reason)
+
+        is ModuleExpr.Ref -> resolveRef(expr, declarations, currentFile, anchor, seen)
+
+        is ModuleExpr.Plus -> resolvePlus(expr, declarations, currentFile, anchor, seen)
+
+        is ModuleExpr.Overriding -> {
+            val left = resolveExpr(expr.left, declarations, currentFile, anchor, seen)
+            val right = resolveExpr(expr.right, declarations, currentFile, anchor, seen)
+            left.overriding(right)
+        }
+
+        is ModuleExpr.OverridingConfig -> {
+            val left = resolveExpr(expr.left, declarations, currentFile, anchor, seen)
+            val site = anchor ?: expr.at
+            left.overriding(GraphFragment(provides = mapOf(LAYERED_KEY to site)))
+        }
+
+        is ModuleExpr.Choice ->
+            expr.branches.fold(GraphFragment()) { acc, branch ->
+                acc.or(resolveExpr(branch, declarations, currentFile, anchor, seen))
+            }
+
+        is ModuleExpr.BoundTo -> resolveExpr(expr.left, declarations, currentFile, anchor, seen).keyedAs(expr.key)
+    }
+
+private fun resolveRef(
+    expr: ModuleExpr.Ref,
+    declarations: Map<String, ModuleDecl>,
+    currentFile: String,
+    anchor: FactSite?,
+    seen: Set<String>,
+): GraphFragment {
+    if (expr.callableId in seen) return GraphFragment(unread = "${expr.callableId}, which refers to itself")
+    val decl =
+        declarations[expr.callableId] ?: return GraphFragment(unread = "${expr.callableId}, which has no source here")
+    val nextAnchor = if (decl.at.file == currentFile) null else anchor ?: expr.at
+    val resolved = resolveExpr(decl.expr, declarations, decl.at.file, nextAnchor, seen + expr.callableId)
+    return if (nextAnchor != null) resolved.anchor(nextAnchor) else resolved
+}
+
+private fun resolvePlus(
+    expr: ModuleExpr.Plus,
+    declarations: Map<String, ModuleDecl>,
+    currentFile: String,
+    anchor: FactSite?,
+    seen: Set<String>,
+): GraphFragment {
+    val left = resolveExpr(expr.left, declarations, currentFile, anchor, seen)
+    val right = resolveExpr(expr.right, declarations, currentFile, anchor, seen)
+    if (left.unread != null) return left
+    if (right.unread != null) return right
+    val clash = left.ambiguous(right)
+    return if (clash != null) {
+        GraphFragment(unread = "$clash, provided both inside a choice and outside one")
+    } else {
+        left + right
+    }
+}
+
+private const val LAYERED_KEY = "dev.surefold.app.typesafe.Layered"

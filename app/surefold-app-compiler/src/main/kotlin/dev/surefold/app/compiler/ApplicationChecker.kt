@@ -165,23 +165,51 @@ private fun declarationNameOffset(text: String): Int? {
     val keyword = Regex("""\b(class|object|interface)\b""")
     var index = 0
     while (index < text.length) {
-        when {
-            text.startsWith("/*", index) -> {
-                val end = text.indexOf("*/", index + 2)
-                index = if (end >= 0) end + 2 else return null
-            }
-
-            text.startsWith("//", index) -> {
-                val end = text.indexOf('\n', index + 2)
-                index = if (end >= 0) end + 1 else return null
-            }
-
-            else -> {
-                val match = keyword.matchAt(text, index)
-                if (match != null) return match.range.first
-                index++
-            }
+        val skipped = skipNonCode(text, index)
+        if (skipped != null) {
+            if (skipped < 0) return null
+            index = skipped
+            continue
         }
+        val match = keyword.matchAt(text, index)
+        if (match != null) return match.range.first
+        index++
     }
     return null
+}
+
+private const val TRIPLE_QUOTE = "\"\"\""
+
+/**
+ * Skip comments, string literals (raw and escaped), and char literals. Returns null if [index] starts code, -1 if a
+ * literal/comment is unterminated, else the next index past it.
+ */
+private fun skipNonCode(text: String, index: Int): Int? =
+    when {
+        text.startsWith("/*", index) -> text.indexOf("*/", index + 2).let { if (it >= 0) it + 2 else -1 }
+
+        text.startsWith("//", index) -> text.indexOf('\n', index + 2).let { if (it >= 0) it + 1 else -1 }
+
+        text.startsWith(TRIPLE_QUOTE, index) ->
+            text.indexOf(TRIPLE_QUOTE, index + TRIPLE_QUOTE.length).let {
+                if (it >= 0) it + TRIPLE_QUOTE.length else -1
+            }
+
+        text[index] == '"' -> skipQuoted(text, index, '"')
+
+        text[index] == '\'' -> skipQuoted(text, index, '\'')
+
+        else -> null
+    }
+
+private fun skipQuoted(text: String, start: Int, quote: Char): Int {
+    var index = start + 1
+    while (index < text.length) {
+        when (text[index]) {
+            '\\' -> index += 2
+            quote -> return index + 1
+            else -> index++
+        }
+    }
+    return -1
 }
