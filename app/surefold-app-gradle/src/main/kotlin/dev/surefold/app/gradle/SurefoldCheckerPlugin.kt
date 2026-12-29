@@ -85,7 +85,6 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         fingerprintProvider: Provider<String>,
         pluginClasspathConfig: org.gradle.api.artifacts.Configuration?,
     ) {
-        val sourceFiles = project.files(kotlinCompilation.defaultSourceSet.kotlin)
         val pluginClasspathFiles =
             if (pluginClasspathConfig != null) project.files(pluginClasspathConfig) else project.files()
         val storeDirString = storePath.toAbsolutePath().toString()
@@ -97,6 +96,8 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         project.tasks.named(kotlinCompilation.compileKotlinTaskName).configure { task ->
             // Dedicated committed/ outputs.dir pairs deterministic committed.bin with .class outputs for FROM-CACHE.
             task.outputs.dir(committedDirFile)
+            // Capture the task's effective source files (including generated/task-added sources).
+            val taskSourceFiles = task.inputs.sourceFiles
 
             var currentAttempt = ""
             task.doFirst {
@@ -108,7 +109,7 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
             task.doLast {
                 val urls = pluginClasspathFiles.files.map { file -> file.toURI().toURL() }.toTypedArray()
                 val sourcePaths =
-                    sourceFiles.files
+                    taskSourceFiles.files
                         .filter { entry -> entry.isFile && entry.extension == "kt" }
                         .map { entry -> entry.canonicalPath }
                         .sorted()

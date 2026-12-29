@@ -97,8 +97,10 @@ object GraphGateMain {
                 attemptId = attemptId,
                 inputFingerprint = inputFingerprint,
                 epoch = epoch,
+                projectRoot = projectRoot,
                 currentHashes = currentHashes,
                 stagedFiles = stagedFiles,
+                allWarningsAsErrors = allWarningsAsErrors,
             )
         }
 
@@ -116,16 +118,40 @@ object GraphGateMain {
         )
     }
 
+    @Suppress("LongParameterList")
     private fun handleFallbackCommit(
         store: GraphFactStore,
         storePath: Path,
         attemptId: String,
         inputFingerprint: String,
         epoch: String,
+        projectRoot: Path,
         currentHashes: Map<String, String>,
         stagedFiles: Map<String, FileGraphFacts>,
+        allWarningsAsErrors: Boolean,
     ): Array<String> {
+        val stagingFile = store.stagingFileFor(attemptId)
+        val deferredFile = stagingFile.resolveSibling("${stagingFile.fileName}.deferred")
+        val deferredRoots =
+            if (Files.exists(deferredFile)) {
+                Files.readAllLines(deferredFile).filter { it.isNotBlank() }.toSet()
+            } else {
+                emptySet()
+            }
+        if (deferredRoots.isNotEmpty()) {
+            val declarations = buildMap { stagedFiles.values.forEach { putAll(it.declarations) } }
+            val roots = stagedFiles.values.flatMap { it.roots }.filter { it.name in deferredRoots }
+            val (diagnostics, shouldFail) =
+                collectDiagnostics(roots, emptySet(), deferredRoots, declarations, projectRoot, allWarningsAsErrors)
+            if (shouldFail) {
+                Files.deleteIfExists(deferredFile)
+                store.abortStaging(attemptId)
+                invalidateCommitted(storePath)
+                return diagnostics.toTypedArray()
+            }
+        }
         if (!stagedFiles.keys.containsAll(currentHashes.keys)) {
+            Files.deleteIfExists(deferredFile)
             store.abortStaging(attemptId)
             invalidateCommitted(storePath)
             return arrayOf(
@@ -135,6 +161,7 @@ object GraphGateMain {
         }
         val seed = GraphSnapshot(inputFingerprint, currentHashes, stagedFiles)
         store.stage(seed, attemptId = attemptId)
+        Files.deleteIfExists(deferredFile)
         if (!store.commit(attemptId = attemptId, expectedFingerprint = inputFingerprint)) {
             invalidateCommitted(storePath)
             return arrayOf("e: surefold-app: failed to commit initial graph fact store")
@@ -168,7 +195,10 @@ object GraphGateMain {
         }
         val mergedFiles = committed.merge(stagedFiles = stagedFiles, deletedFiles = diff.deleted)
         val mergedSnapshot = GraphSnapshot(inputFingerprint, currentHashes, mergedFiles)
-        val affected = mergedSnapshot.affectedRoots(changedFiles = diff.allChanged, previous = committed)
+        // Include stagedFiles.keys so recompiled providers with unchanged text hashes (e.g. constructor changes)
+        // still trigger reverse-edge root validation.
+        val affected =
+            mergedSnapshot.affectedRoots(changedFiles = diff.allChanged + stagedFiles.keys, previous = committed)
         val declarations = buildMap { mergedFiles.values.forEach { putAll(it.declarations) } }
 
         val stagingFile = store.stagingFileFor(attemptId)
@@ -324,8 +354,8 @@ object GraphGateMain {
     private fun relativizePath(raw: String, projectRoot: Path): String {
         val path = Path.of(raw)
         val normalized = if (path.isAbsolute) path.normalize() else projectRoot.resolve(path).normalize()
-        return if (normalized.startsWith(projectRoot)) {
-            projectRoot.relativize(normalized).toString().replace('\\', '/')
+        return if (normalized.root == projectRoot.root) {
+            projectRoot.relativize(normalized).normalize().toString().replace('\\', '/')
         } else {
             normalized.toString().replace('\\', '/')
         }
