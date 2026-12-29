@@ -1,7 +1,9 @@
 package dev.surefold.app.compiler
 
+import org.jetbrains.kotlin.KtLightSourceElement
 import org.jetbrains.kotlin.KtSourceElement
 import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
+import org.jetbrains.kotlin.diagnostics.LightTreePositioningStrategies
 import org.jetbrains.kotlin.diagnostics.reportOn
 import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
@@ -10,7 +12,6 @@ import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirClass
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirProperty
-import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
 import org.jetbrains.kotlin.fir.types.classId
@@ -18,7 +19,6 @@ import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
-import org.jetbrains.kotlin.text
 
 /** The class every application extends, which is how one is recognised without an annotation. */
 private val surefoldApp = ClassId(FqName("dev.surefold.app"), Name.identifier("SurefoldApp"))
@@ -146,99 +146,31 @@ internal fun siteOfIn(
 }
 
 /**
- * Matches [SourceElementPositioningStrategies.DECLARATION_NAME] on a [FirClass] declaration so `UNREAD` findings carry
- * the same `file:line:column` as `kotlinc`'s rendered diagnostic.
+ * Matches [SourceElementPositioningStrategies.DECLARATION_NAME] on a [FirClass] declaration using Kotlin's own
+ * [LightTreePositioningStrategies.DECLARATION_NAME] so `UNREAD` findings carry the exact same `file:line:column` as
+ * `kotlinc` without brittle source-text scanning.
  */
 internal fun declarationNameSite(declaration: FirClass, file: FirFile?): FactSite? {
     val source = declaration.source ?: return null
     val path = filePath(file) ?: return null
-    if (declaration !is FirRegularClass) return null
-    val relative = declarationNameOffset(source.text.toString()) ?: return null
-    val offset = source.startOffset + relative
+    val offset =
+        if (source is KtLightSourceElement) {
+            LightTreePositioningStrategies.DECLARATION_NAME.mark(
+                    source.lighterASTNode,
+                    source.startOffset,
+                    source.endOffset,
+                    source.treeStructure,
+                )
+                .firstOrNull()
+                ?.startOffset ?: source.startOffset
+        } else {
+            source.startOffset
+        }
     val lineAndColumn = file?.sourceFileLinesMapping?.getLineAndColumnByOffset(offset)
-    val line = lineAndColumn?.first?.plus(1)
-    val column = lineAndColumn?.second?.plus(1)
-    return FactSite(file = path, line = line, column = column, startOffset = offset)
-}
-
-private fun declarationNameOffset(text: String): Int? {
-    val keyword = Regex("""\b(class|object|interface)\b""")
-    var index = 0
-    while (index < text.length) {
-        val skipped = skipNonCode(text, index)
-        if (skipped != null) {
-            if (skipped < 0) return null
-            index = skipped
-            continue
-        }
-        val match = keyword.matchAt(text, index)
-        if (match != null) return match.range.first
-        index++
-    }
-    return null
-}
-
-private const val TRIPLE_QUOTE = "\"\"\""
-
-/**
- * Skip comments, string literals (raw and escaped), and char literals. Returns null if [index] starts code, -1 if a
- * literal/comment is unterminated, else the next index past it.
- */
-private fun skipNonCode(text: String, index: Int): Int? =
-    when {
-        text.startsWith("/*", index) -> text.indexOf("*/", index + 2).let { if (it >= 0) it + 2 else -1 }
-
-        text.startsWith("//", index) -> text.indexOf('\n', index + 2).let { if (it >= 0) it + 1 else -1 }
-
-        text.startsWith(TRIPLE_QUOTE, index) ->
-            text.indexOf(TRIPLE_QUOTE, index + TRIPLE_QUOTE.length).let {
-                if (it >= 0) it + TRIPLE_QUOTE.length else -1
-            }
-
-        text[index] == '"' -> skipQuoted(text, index, '"')
-
-        text[index] == '\'' -> skipQuoted(text, index, '\'')
-
-        text[index] == '@' -> skipAnnotation(text, index)
-
-        else -> null
-    }
-
-/** Skip an annotation token including its balanced parenthesised argument list (e.g. `@Tag(Foo::class)`). */
-private fun skipAnnotation(text: String, start: Int): Int {
-    var index = start + 1
-    while (index < text.length && (text[index].isLetterOrDigit() || text[index] in "._:")) index++
-    return if (index < text.length && text[index] == '(') skipParens(text, index) else index
-}
-
-private fun skipParens(text: String, openIndex: Int): Int {
-    var index = openIndex + 1
-    var depth = 1
-    while (index < text.length && depth > 0) {
-        val ch = text[index]
-        val next =
-            when {
-                ch == '(' || ch == ')' -> {
-                    depth += if (ch == '(') 1 else -1
-                    index + 1
-                }
-
-                else -> skipNonCode(text, index) ?: (index + 1)
-            }
-        if (next < 0) return -1
-        index = next
-    }
-    return if (depth == 0) index else -1
-}
-
-private fun skipQuoted(text: String, start: Int, quote: Char): Int {
-    var index = start + 1
-    while (index < text.length) {
-        when (text[index]) {
-            '\\' -> index += 2
-            quote -> return index + 1
-            else -> index++
-        }
-    }
-    return -1
+    return FactSite(
+        file = path,
+        line = lineAndColumn?.first?.plus(1),
+        column = lineAndColumn?.second?.plus(1),
+        startOffset = offset,
+    )
 }

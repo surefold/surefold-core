@@ -264,8 +264,11 @@ internal enum class DeclKind {
     FUNCTION,
 }
 
-/** Unique declaration key within a project's graph facts so `val pump` and `fun pump()` never overwrite each other. */
-internal data class DeclKey(val kind: DeclKind, val callableId: String)
+/**
+ * Unique declaration key within a project's graph facts so `val pump` and `fun pump()` never overwrite each other, and
+ * `private` declarations in two files of the same package stay isolated by [file].
+ */
+internal data class DeclKey(val kind: DeclKind, val callableId: String, val file: String? = null)
 
 /** Serializable per-file module expression extracted from `Reader` without crossing file boundaries (spec 0325). */
 internal sealed interface ModuleExpr {
@@ -275,9 +278,10 @@ internal sealed interface ModuleExpr {
         val callableId: String,
         val at: FactSite,
         val kind: DeclKind = DeclKind.PROPERTY,
+        val file: String? = null,
     ) : ModuleExpr {
         val key: DeclKey
-            get() = DeclKey(kind, callableId)
+            get() = DeclKey(kind, callableId, file)
     }
 
     data class Plus(val left: ModuleExpr, val right: ModuleExpr) : ModuleExpr
@@ -348,10 +352,15 @@ internal fun resolveExpr(
             left.overriding(GraphFragment(provides = mapOf(LAYERED_KEY to site)))
         }
 
-        // Match `Reader.kt`'s exact fold direction (`branch.or(acc)`) so choice anchors and raw finding order agree.
+        // Preserve both left-to-right unread precedence (matching `Gave.up()`) and `branch.or(acc)` binding order.
         is ModuleExpr.Choice ->
             expr.branches.fold(GraphFragment()) { acc, branch ->
-                resolveExpr(branch, declarations, currentFile, anchor, seen).or(acc)
+                val next = resolveExpr(branch, declarations, currentFile, anchor, seen)
+                when {
+                    acc.unread != null -> acc
+                    next.unread != null -> next
+                    else -> next.or(acc)
+                }
             }
 
         is ModuleExpr.BoundTo -> resolveExpr(expr.left, declarations, currentFile, anchor, seen).keyedAs(expr.key)

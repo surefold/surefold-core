@@ -654,7 +654,7 @@ private const val PUMP = "app.Pump"
 private const val MISSING = "app.Missing"
 private const val BETA = "app.Beta"
 
-private data class ExpectedDiagnostic(
+internal data class ExpectedDiagnostic(
     val severity: CompilerMessageSeverity,
     val message: String,
     val fileSuffix: String,
@@ -676,12 +676,12 @@ private fun String?.suffixOf(): String =
         } ?: path.substringAfterLast('/')
     } ?: "unknown"
 
-private fun CompilerDiagnostic.normalize() = ExpectedDiagnostic(severity, message, file.suffixOf(), line, column)
+internal fun CompilerDiagnostic.normalize() = ExpectedDiagnostic(severity, message, file.suffixOf(), line, column)
 
-private fun GraphFinding.normalize() =
+internal fun GraphFinding.normalize() =
     ExpectedDiagnostic(severity.toCompilerSeverity(), message, at.file.suffixOf(), at.line, at.column)
 
-private fun Compiled.surefoldDiagnostics(): List<CompilerDiagnostic> = diagnostics.filter {
+internal fun Compiled.surefoldDiagnostics(): List<CompilerDiagnostic> = diagnostics.filter {
     (it.severity == CompilerMessageSeverity.ERROR || it.severity == CompilerMessageSeverity.WARNING) &&
         it.message.startsWith(SUREFOLD_APP_PREFIX)
 }
@@ -698,18 +698,18 @@ private fun ModuleExpr.containsRef(callableId: String): Boolean =
         is ModuleExpr.Unread -> false
     }
 
-private data class SplitResult(
+internal data class SplitResult(
     val root: AppRoot,
     val resolved: GraphFragment,
     val findings: List<GraphFinding>,
 )
 
-private data class ExtractedSplit(
+internal data class ExtractedSplit(
     val providerFacts: Map<String, FileGraphFacts>,
     val appFacts: FileGraphFacts,
 )
 
-private fun extractAndValidateSplit(providerFiles: Map<String, String>, appSource: String): SplitResult {
+internal fun extractAndValidateSplit(providerFiles: Map<String, String>, appSource: String): SplitResult {
     val split = extractFactsWithPrecompiledProvider(providerFiles, appSource)
     val declarations = buildMap {
         split.providerFacts.values.forEach { putAll(it.declarations) }
@@ -727,7 +727,7 @@ private fun extractAndValidateSplit(providerFiles: Map<String, String>, appSourc
     return SplitResult(root, resolved, findings)
 }
 
-private fun extractFactsWithPrecompiledProvider(
+internal fun extractFactsWithPrecompiledProvider(
     providerFiles: Map<String, String>,
     appSource: String,
 ): ExtractedSplit {
@@ -888,7 +888,7 @@ internal class FactCaptureRegistrar : CompilerPluginRegistrar() {
     }
 }
 
-private fun compileWithPrecompiledProvider(providerSource: String, appSource: String): Compiled {
+internal fun compileWithPrecompiledProvider(providerSource: String, appSource: String): Compiled {
     val plugin =
         requireNotNull(System.getProperty("surefold.app.compiler.plugin")) {
             "the build must pass -Dsurefold.app.compiler.plugin; see surefold-app-compiler/build.gradle.kts"
@@ -1194,7 +1194,7 @@ internal object Demo : SurefoldApp<Root>() {
 }
 """
 
-private const val PRECOMPILED_PROVIDER =
+internal const val PRECOMPILED_PROVIDER =
     """
 package provider
 

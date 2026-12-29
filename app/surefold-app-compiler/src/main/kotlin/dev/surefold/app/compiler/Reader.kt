@@ -439,7 +439,13 @@ private fun extractModuleDecl(
                 ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
                 ?.let { init ->
                     val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
-                    val key = DeclKey(DeclKind.PROPERTY, declaration.symbol.callableId.toString())
+                    val scope =
+                        if (declaration.status.visibility == org.jetbrains.kotlin.descriptors.Visibilities.Private) {
+                            path
+                        } else {
+                            null
+                        }
+                    val key = DeclKey(DeclKind.PROPERTY, declaration.symbol.callableId.toString(), scope)
                     ModuleDecl(key, readExpr(init, file, sites), at)
                 }
 
@@ -449,7 +455,13 @@ private fun extractModuleDecl(
                 ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
                 ?.let { body ->
                     val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
-                    val key = DeclKey(DeclKind.FUNCTION, declaration.symbol.callableId.toString())
+                    val scope =
+                        if (declaration.status.visibility == org.jetbrains.kotlin.descriptors.Visibilities.Private) {
+                            path
+                        } else {
+                            null
+                        }
+                    val key = DeclKey(DeclKind.FUNCTION, declaration.symbol.callableId.toString(), scope)
                     ModuleDecl(key, readExpr(body, file, sites), at)
                 }
 
@@ -495,7 +507,13 @@ private fun readExpr(
             if (symbol == null) {
                 ModuleExpr.Unread("a reference that did not resolve", fallback)
             } else {
-                ModuleExpr.Ref(symbol.callableId.toString(), fallback)
+                val scope =
+                    if (symbol.rawStatus.visibility == org.jetbrains.kotlin.descriptors.Visibilities.Private) {
+                        filePath(file)
+                    } else {
+                        null
+                    }
+                ModuleExpr.Ref(symbol.callableId.toString(), fallback, DeclKind.PROPERTY, scope)
             }
         }
 
