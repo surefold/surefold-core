@@ -73,11 +73,17 @@ object GraphGateMain {
             } else {
                 null
             }
+        // Filter staged entries strictly to current sources so deleted/obsolete files cannot hide missing refs.
         val stagedFiles =
-            stagedSnapshot?.files.orEmpty().entries.associate { (_, facts) ->
-                val rel = relativizeFileFacts(facts, projectRoot)
-                rel.file to rel
-            }
+            stagedSnapshot
+                ?.files
+                .orEmpty()
+                .entries
+                .associate { (_, facts) ->
+                    val rel = relativizeFileFacts(facts, projectRoot)
+                    rel.file to rel
+                }
+                .filterKeys { it in currentHashes }
         val committed =
             when (val loaded = store.loadCommitted(inputFingerprint, restoredFromCache = restoredFromCache)) {
                 is LoadResult.Ready -> loaded.snapshot
@@ -231,7 +237,23 @@ object GraphGateMain {
     ): Boolean =
         root.rootSite.file !in recompiledFiles ||
             root.name in deferredRoots ||
-            refsOfExpr(root.expr).any { key -> declarations[key]?.let { it.at.file !in recompiledFiles } == true }
+            usesExternalDecl(root.expr, recompiledFiles, declarations, mutableSetOf())
+
+    private fun usesExternalDecl(
+        expr: ModuleExpr,
+        recompiledFiles: Set<String>,
+        declarations: Map<DeclKey, ModuleDecl>,
+        seen: MutableSet<DeclKey>,
+    ): Boolean =
+        refsOfExpr(expr).any { key ->
+            val decl = declarations[key]
+            when {
+                decl == null -> false
+                decl.at.file !in recompiledFiles -> true
+                !seen.add(key) -> false
+                else -> usesExternalDecl(decl.expr, recompiledFiles, declarations, seen)
+            }
+        }
 
     private fun findingsForRoot(root: AppRoot, declarations: Map<DeclKey, ModuleDecl>): List<GraphFinding> {
         val resolved = resolveExpr(root.expr, declarations, root.rootSite.file)

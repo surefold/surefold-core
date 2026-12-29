@@ -405,7 +405,7 @@ internal fun extractFileFacts(
     val roots = mutableListOf<AppRoot>()
 
     for (declaration in file.declarations) {
-        collectFileFacts(declaration, file, path, sites, declarations, roots)
+        collectFileFacts(declaration, file, path, sites, declarations, roots, suppressedNames(file.annotations))
     }
 
     return FileGraphFacts(file = path, declarations = declarations, roots = roots)
@@ -419,12 +419,14 @@ private fun collectFileFacts(
     sites: MutableMap<Int, KtSourceElement>,
     declarations: MutableMap<DeclKey, ModuleDecl>,
     roots: MutableList<AppRoot>,
+    enclosingSuppressed: Set<String>,
 ) {
     extractModuleDecl(declaration, file, path, sites)?.let { declarations[it.key] = it }
-    extractAppRoot(declaration, file, path, sites)?.let { roots += it }
+    extractAppRoot(declaration, file, path, sites, enclosingSuppressed)?.let { roots += it }
     if (declaration is org.jetbrains.kotlin.fir.declarations.FirRegularClass) {
+        val nextSuppressed = enclosingSuppressed + suppressedNames(declaration.annotations)
         for (nested in declaration.declarations) {
-            collectFileFacts(nested, file, path, sites, declarations, roots)
+            collectFileFacts(nested, file, path, sites, declarations, roots, nextSuppressed)
         }
     }
 }
@@ -476,6 +478,7 @@ private fun extractAppRoot(
     file: FirFile,
     path: String,
     sites: MutableMap<Int, KtSourceElement>,
+    enclosingSuppressed: Set<String>,
 ): AppRoot? {
     if (declaration !is org.jetbrains.kotlin.fir.declarations.FirClass) return null
     if (declaration.superTypeRefs.none { it.coneType.classId == SUREFOLD_APP_CLASS_ID }) return null
@@ -493,7 +496,7 @@ private fun extractAppRoot(
             ModuleExpr.Unread("a shape it does not know", rootSite)
         }
     val suppressed =
-        suppressedNames(file.annotations) +
+        enclosingSuppressed +
             suppressedNames(declaration.annotations) +
             prop?.annotations?.let(::suppressedNames).orEmpty()
     return AppRoot(

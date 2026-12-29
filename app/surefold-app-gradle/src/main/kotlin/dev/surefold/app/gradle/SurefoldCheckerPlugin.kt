@@ -85,41 +85,48 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         fingerprintProvider: Provider<String>,
         pluginClasspathConfig: org.gradle.api.artifacts.Configuration?,
     ) {
-        val sourceFiles = kotlinCompilation.defaultSourceSet.kotlin.files
-        val committedDir = storePath.resolve("committed")
+        val sourceFiles = project.files(kotlinCompilation.defaultSourceSet.kotlin)
+        val pluginClasspathFiles =
+            if (pluginClasspathConfig != null) project.files(pluginClasspathConfig) else project.files()
+        val storeDirString = storePath.toAbsolutePath().toString()
+        val committedDirFile = storePath.resolve("committed").toFile()
+        val attemptFile = storePath.resolve("attempt.id").toFile()
+        val projectDirPath = project.projectDir.canonicalPath
+        val werrorProvider = project.provider { effectiveWarningsAsErrors(project, kotlinCompilation) }
+
         project.tasks.named(kotlinCompilation.compileKotlinTaskName).configure { task ->
             // Dedicated committed/ outputs.dir pairs deterministic committed.bin with .class outputs for FROM-CACHE.
-            task.outputs.dir(committedDir.toFile())
+            task.outputs.dir(committedDirFile)
 
-            val attemptFile = storePath.resolve("attempt.id")
             var currentAttempt = ""
             task.doFirst {
                 Files.createDirectories(storePath)
-                Files.createDirectories(committedDir)
+                Files.createDirectories(committedDirFile.toPath())
                 currentAttempt = UUID.randomUUID().toString()
-                Files.writeString(attemptFile, currentAttempt)
+                Files.writeString(attemptFile.toPath(), currentAttempt)
             }
             task.doLast {
-                val urls = pluginClasspathConfig?.files.orEmpty().map { file -> file.toURI().toURL() }.toTypedArray()
+                val urls = pluginClasspathFiles.files.map { file -> file.toURI().toURL() }.toTypedArray()
                 val sourcePaths =
-                    sourceFiles
+                    sourceFiles.files
                         .filter { entry -> entry.isFile && entry.extension == "kt" }
                         .map { entry -> entry.canonicalPath }
                         .sorted()
                         .toTypedArray()
+                val attemptPath = attemptFile.toPath()
                 val attempt = currentAttempt.ifEmpty {
-                    if (Files.exists(attemptFile)) Files.readString(attemptFile).trim() else ""
+                    if (Files.exists(attemptPath)) Files.readString(attemptPath).trim() else ""
                 }
-                Files.deleteIfExists(attemptFile)
-                val werror = taskWarningsAsErrors(task) ?: effectiveWarningsAsErrors(project, kotlinCompilation)
+                Files.deleteIfExists(attemptPath)
+                val werror = taskWarningsAsErrors(task) ?: werrorProvider.get()
                 val diagnostics =
                     invokeGate(
                         urls = urls,
-                        storeDir = storePath.toAbsolutePath().toString(),
+                        storeDir = storeDirString,
                         attemptId = attempt,
                         inputFingerprint = fingerprintProvider.get(),
                         epoch = "deterministic",
-                        projectDir = project.projectDir.canonicalPath,
+                        projectDir = projectDirPath,
                         sourcePaths = sourcePaths,
                         allWarningsAsErrors = werror,
                         restoredFromCache = task.state.skipMessage == "FROM-CACHE",
@@ -144,7 +151,12 @@ class SurefoldCheckerPlugin : KotlinCompilerPluginSupportPlugin {
         allWarningsAsErrors: Boolean,
         restoredFromCache: Boolean,
     ): Array<String> {
-        if (urls.isEmpty() || attemptId.isEmpty()) return emptyArray()
+        if (urls.isEmpty()) {
+            throw GradleException("surefold-app graph check could not run: compiler plugin classpath is empty")
+        }
+        if (attemptId.isEmpty()) {
+            throw GradleException("surefold-app graph check could not run: missing compilation attempt id")
+        }
         URLClassLoader(urls, SurefoldCheckerPlugin::class.java.classLoader).use { loader ->
             val gateClass = loader.loadClass("dev.surefold.app.compiler.GraphGateMain")
             val method =
