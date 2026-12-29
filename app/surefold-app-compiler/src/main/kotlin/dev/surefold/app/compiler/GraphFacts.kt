@@ -311,7 +311,18 @@ internal data class AppRoot(
     val rootSite: FactSite,
     val unreadSite: FactSite,
     val expr: ModuleExpr,
+    val suppressed: Set<String> = emptySet(),
 )
+
+/** Diagnostic factory name matching `@Suppress("SUREFOLD_APP_*")` in Kotlin source. */
+internal fun FindingKind.diagnosticName(): String =
+    when (this) {
+        FindingKind.UNREAD -> "SUREFOLD_APP_UNREAD"
+        FindingKind.MISSING -> "SUREFOLD_APP_MISSING"
+        FindingKind.DUPLICATE -> "SUREFOLD_APP_DUPLICATE"
+        FindingKind.CYCLE -> "SUREFOLD_APP_CYCLE"
+        FindingKind.UNREACHABLE -> "SUREFOLD_APP_UNREACHABLE"
+    }
 
 /** Per-file graph facts captured during analysis without reading across file boundaries (spec 0325). */
 internal data class FileGraphFacts(

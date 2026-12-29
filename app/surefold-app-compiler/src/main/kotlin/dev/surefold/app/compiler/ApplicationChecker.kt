@@ -31,7 +31,10 @@ private val module = Name.identifier("module")
  * A graph this cannot read is left alone rather than guessed at, so an application assembled in a way the reader does
  * not know is silent here and still checked by `surefoldWiring`, which runs it.
  */
-internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecker(MppCheckerKind.Common) {
+internal class ApplicationChecker(
+    private val verbose: Boolean,
+    private val graphStore: GraphStoreConfig? = null,
+) : FirClassChecker(MppCheckerKind.Common) {
 
     @OptIn(SymbolInternals::class)
     context(context: CheckerContext, reporter: DiagnosticReporter)
@@ -52,19 +55,54 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
         val file = context.containingFileSymbol?.fir
         val rootSite = siteOfIn(declaration.source, file, sitesByOffset) ?: FactSite(filePath(file) ?: "unknown")
         val unreadSite = declarationNameSite(declaration, file) ?: rootSite
+        // When a cross-file symbol lives in committed.bin, defer validation to GraphGateMain.doLast so there is ONE
+        // authoritative result against the complete merged snapshot (no premature stale errors or duplicate reports).
+        if (graph == null && canDeferToCommittedStore(declaration, file, gave.at)) return
         val fragment = graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
         val findings = validateGraph(declaration.rootKey(), rootSite, fragment, gave.at, unreadSite)
-
-        findings.forEach { finding ->
-            val at = finding.at.startOffset?.let { sitesByOffset[it] } ?: declaration.source
-            reporter.reportOn(at, finding.kind.diagnostic(), finding.detail, context)
-        }
+        reportFindings(findings, sitesByOffset, declaration.source)
 
         if (verbose) {
             val unreached = graph?.unreachedFrom(declaration).orEmpty()
             val read = declaration.read(graph, gave, unreached)
             reporter.reportOn(declaration.source, SurefoldDiagnostics.SUREFOLD_APP_FOUND, read, context)
         }
+    }
+
+    context(context: CheckerContext, reporter: DiagnosticReporter)
+    private fun reportFindings(
+        findings: List<GraphFinding>,
+        sitesByOffset: Map<Int, KtSourceElement>,
+        fallback: KtSourceElement?,
+    ) {
+        findings.forEach { finding ->
+            val at = finding.at.startOffset?.let { sitesByOffset[it] } ?: fallback
+            reporter.reportOn(at, finding.kind.diagnostic(), finding.detail, context)
+        }
+    }
+
+    private fun canDeferToCommittedStore(
+        declaration: FirClass,
+        file: FirFile?,
+        reason: String?,
+    ): Boolean {
+        val config = graphStore ?: return false
+        if (file == null || reason?.contains("has no source here") != true) return false
+        val loaded = GraphFactStore(config.directory).loadCommitted(config.inputFingerprint)
+        if (loaded !is LoadResult.Ready) return false
+        val fileFacts = extractFileFacts(file)
+        val rootName = declaration.symbol.classId.asFqNameString()
+        val appRoot = fileFacts.roots.firstOrNull { it.name == rootName } ?: return false
+        val declarations = buildMap {
+            loaded.snapshot.files.values.forEach { putAll(it.declarations) }
+            putAll(fileFacts.declarations)
+        }
+        val missingId = reason.substringBefore(", which has no source here").trim()
+        val missingKnown = declarations.keys.any { it.callableId == missingId }
+        if (!missingKnown && resolveExpr(appRoot.expr, declarations, fileFacts.file).unread != null) return false
+        // Record this exact deferral inside the SHA-256-protected staging snapshot (no sidecar file).
+        GraphFactsRecorder.recordDeferred(config, rootName)
+        return true
     }
 
     private fun FindingKind.diagnostic() =

@@ -396,14 +396,16 @@ private val MODULE_PROP_NAME = Name.identifier("module")
  * across file boundaries (spec 0325).
  */
 @OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
-internal fun extractFileFacts(file: FirFile): FileGraphFacts {
+internal fun extractFileFacts(
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement> = mutableMapOf(),
+): FileGraphFacts {
     val path = filePath(file) ?: "unknown"
-    val sites = mutableMapOf<Int, KtSourceElement>()
     val declarations = linkedMapOf<DeclKey, ModuleDecl>()
     val roots = mutableListOf<AppRoot>()
 
     for (declaration in file.declarations) {
-        collectFileFacts(declaration, file, path, sites, declarations, roots)
+        collectFileFacts(declaration, file, path, sites, declarations, roots, suppressedNames(file.annotations))
     }
 
     return FileGraphFacts(file = path, declarations = declarations, roots = roots)
@@ -417,12 +419,14 @@ private fun collectFileFacts(
     sites: MutableMap<Int, KtSourceElement>,
     declarations: MutableMap<DeclKey, ModuleDecl>,
     roots: MutableList<AppRoot>,
+    enclosingSuppressed: Set<String>,
 ) {
     extractModuleDecl(declaration, file, path, sites)?.let { declarations[it.key] = it }
-    extractAppRoot(declaration, file, path, sites)?.let { roots += it }
+    extractAppRoot(declaration, file, path, sites, enclosingSuppressed)?.let { roots += it }
     if (declaration is org.jetbrains.kotlin.fir.declarations.FirRegularClass) {
+        val nextSuppressed = enclosingSuppressed + suppressedNames(declaration.annotations)
         for (nested in declaration.declarations) {
-            collectFileFacts(nested, file, path, sites, declarations, roots)
+            collectFileFacts(nested, file, path, sites, declarations, roots, nextSuppressed)
         }
     }
 }
@@ -474,23 +478,71 @@ private fun extractAppRoot(
     file: FirFile,
     path: String,
     sites: MutableMap<Int, KtSourceElement>,
+    enclosingSuppressed: Set<String>,
 ): AppRoot? {
     if (declaration !is org.jetbrains.kotlin.fir.declarations.FirClass) return null
     if (declaration.superTypeRefs.none { it.coneType.classId == SUREFOLD_APP_CLASS_ID }) return null
     val rootSite = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
     val unreadSite = declarationNameSite(declaration, file) ?: rootSite
-    val init =
-        declaration.declarations
-            .filterIsInstance<org.jetbrains.kotlin.fir.declarations.FirProperty>()
-            .firstOrNull { it.name == MODULE_PROP_NAME }
-            ?.initializer
+    val prop =
+        declaration.declarations.filterIsInstance<org.jetbrains.kotlin.fir.declarations.FirProperty>().firstOrNull {
+            it.name == MODULE_PROP_NAME
+        }
+    val init = prop?.initializer
     val expr =
         if (init != null) {
             readExpr(init, file, sites)
         } else {
             ModuleExpr.Unread("a shape it does not know", rootSite)
         }
-    return AppRoot(declaration.symbol.classId.asFqNameString(), declaration.rootKey(), rootSite, unreadSite, expr)
+    val suppressed =
+        enclosingSuppressed +
+            suppressedNames(declaration.annotations) +
+            prop?.annotations?.let(::suppressedNames).orEmpty()
+    return AppRoot(
+        declaration.symbol.classId.asFqNameString(),
+        declaration.rootKey(),
+        rootSite,
+        unreadSite,
+        expr,
+        suppressed,
+    )
+}
+
+private fun suppressedNames(
+    annotations: List<org.jetbrains.kotlin.fir.expressions.FirAnnotation>,
+): Set<String> = buildSet {
+    annotations
+        .filter { it.annotationTypeRef.coneType.classId?.asFqNameString() == "kotlin.Suppress" }
+        .filterIsInstance<org.jetbrains.kotlin.fir.expressions.FirAnnotationCall>()
+        .flatMap { it.argumentList.arguments }
+        .forEach { extractStringLiterals(it, this) }
+}
+
+@OptIn(org.jetbrains.kotlin.fir.symbols.SymbolInternals::class)
+private fun extractStringLiterals(
+    expression: FirExpression,
+    out: MutableSet<String>,
+    seen: MutableSet<FirPropertySymbol> = mutableSetOf(),
+) {
+    when (expression) {
+        is org.jetbrains.kotlin.fir.expressions.FirLiteralExpression -> (expression.value as? String)?.let(out::add)
+
+        is FirPropertyAccessExpression -> {
+            val symbol = expression.symbol()
+            if (symbol != null && symbol.rawStatus.isConst && seen.add(symbol)) {
+                symbol.fir.initializer?.let { extractStringLiterals(it, out, seen) }
+            }
+        }
+
+        is org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression ->
+            expression.arguments.forEach { extractStringLiterals(it, out, seen) }
+
+        is org.jetbrains.kotlin.fir.expressions.FirCollectionLiteral ->
+            expression.argumentList.arguments.forEach { extractStringLiterals(it, out, seen) }
+
+        else -> Unit
+    }
 }
 
 private fun readExpr(

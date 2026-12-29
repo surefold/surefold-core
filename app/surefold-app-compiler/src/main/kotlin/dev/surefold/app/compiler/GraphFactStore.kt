@@ -27,6 +27,7 @@ internal data class GraphSnapshot(
     val inputFingerprint: String,
     val sourceHashes: Map<String, String>,
     val files: Map<String, FileGraphFacts>,
+    val deferredRoots: Set<String> = emptySet(),
 ) {
     /** Compare committed hashes against [currentHashes] to detect edits, additions, deletions, and renames. */
     fun diffSources(currentHashes: Map<String, String>): SourceDiff {
@@ -113,7 +114,8 @@ internal data class GraphSnapshot(
  * stale, replaced, or mismatched staging is rejected and never overwrites `committed.bin`.
  */
 internal class GraphFactStore(private val directory: Path) {
-    private val committedFile: Path = directory.resolve("committed.bin")
+    private val committedDir: Path = directory.resolve("committed")
+    private val committedFile: Path = committedDir.resolve("committed.bin")
 
     fun stagingFileFor(attemptId: String): Path =
         directory.resolve("staging-${sha256Hex(attemptId).take(ATTEMPT_HASH_LENGTH)}.bin")
@@ -166,7 +168,15 @@ internal class GraphFactStore(private val directory: Path) {
             abortStaging(attemptId)
             return false
         }
-        moveReplacing(stagingFile, committedFile)
+        // Write deterministic committed bytes without attemptId or deferredRoots (both live in staging only).
+        Files.createDirectories(committedDir)
+        val committedTmp = committedDir.resolve("committed.bin.tmp")
+        Files.write(
+            committedTmp,
+            encodeSnapshot(decoded.decoded.snapshot.copy(deferredRoots = emptySet()), attemptId = null),
+        )
+        moveReplacing(committedTmp, committedFile)
+        Files.deleteIfExists(stagingFile)
         Files.deleteIfExists(directory.resolve("${stagingFile.fileName}.tmp"))
         return true
     }
