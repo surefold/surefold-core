@@ -19,6 +19,7 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.symbols.lazyResolveToPhase
 import org.jetbrains.kotlin.fir.types.FirTypeProjectionWithVariance
+import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
@@ -140,60 +141,35 @@ internal class Graph(
             if (alternatives.isEmpty()) emptySet() else setOf(key),
         )
 
+    /** Convert this FIR-backed graph into a serializable [GraphFragment] using [siteOf]. */
+    fun toFragment(siteOf: (KtSourceElement?) -> FactSite?): GraphFragment =
+        GraphFragment(
+            provides = provides.mapValues { (_, site) -> siteOf(site) },
+            needs = needs.map { FactNeed(it.key, it.by, siteOf(it.at)) },
+            shadows = shadows.map { FactShadow(it.key, siteOf(it.shadowed), siteOf(it.wins)) },
+            alternatives = alternatives,
+        )
+
     /** What nothing here builds. A key is missing only where every branch of a choice misses it. */
     fun missing(): List<Need> = needs.filterNot { it.key in provides || it.key in RUNTIME_PROVIDED }
 
     /**
      * The nodes [root] does not reach, each the top of what it took with it.
      *
-     * `Findings.forgotten` names the same set for the same graph at runtime, subtree tops included: a module left out
-     * takes everything under it, and naming all of them is one edit reported as nine.
+     * Delegates to [GraphFragment.unreached] so direct FIR reads and merged fragments share one implementation.
      */
-    fun unreached(root: String): List<String> {
-        val edges = needs.groupBy({ it.by }, { it.key })
-        val lost = provides.keys - reached(edges, setOf(root), setOf(root))
-        return lost.filterNot { key -> lost.any { it != key && key in edges[it].orEmpty() } }.sorted()
-    }
+    fun unreached(root: String): List<String> = toFragment { null }.unreached(root)
 
     /**
      * One ring among the keys this builds, or null where there is none to be sure of.
      *
-     * Kahn's algorithm, as `Plan.kt` runs it, over the same edges and taking the same first key: a ring reported here
-     * and a ring reported there are the same list in the same order. A ring through a key a choice merged is one the
-     * union may have closed itself, and is not reported.
+     * Delegates to [GraphFragment.cycle] so direct FIR reads and merged fragments share one implementation.
      */
-    fun cycle(): List<String>? {
-        val edges = needs.groupBy({ it.by }, { it.key })
-        val stalled = stalled(provides.keys.associateWith { edges[it].orEmpty().toSet() - RUNTIME_PROVIDED })
-        val ring = stalled?.let { walk(it, it.keys.sorted().first(), emptyList()) } ?: return null
-        return if (ring.any { it in alternatives }) null else ring
-    }
+    fun cycle(): List<String>? = toFragment { null }.cycle()
 
     internal companion object {
         val nothing = Graph(emptyMap(), emptyList())
     }
-}
-
-/** What is left when nothing is ready, which is what holds the ring, or null where nothing is. */
-private tailrec fun stalled(remaining: Map<String, Set<String>>): Map<String, Set<String>>? {
-    val ready = remaining.filterValues { it.isEmpty() }.keys
-    return when {
-        remaining.isEmpty() -> null
-        ready.isEmpty() -> remaining
-        else -> stalled((remaining - ready).mapValues { (_, needs) -> needs - ready })
-    }
-}
-
-/** Every key left needs another that is also left, so following one far enough repeats. */
-private tailrec fun walk(edges: Map<String, Set<String>>, at: String, seen: List<String>): List<String> =
-    when (at) {
-        in seen -> seen.dropWhile { it != at } + at
-        else -> walk(edges, edges.getValue(at).sorted().first(), seen + at)
-    }
-
-private tailrec fun reached(edges: Map<String, List<String>>, found: Set<String>, frontier: Set<String>): Set<String> {
-    val next = frontier.flatMap { edges[it].orEmpty() }.toSet() - found
-    return if (next.isEmpty()) found else reached(edges, found + next, next)
 }
 
 /**
@@ -398,9 +374,7 @@ private val SOURCES =
         extension("typesafe", "configFromFile"),
     )
 
-/** What a started graph hands its nodes without any module providing it; `surefold-app` says the same. */
-private val RUNTIME_PROVIDED = setOf("$APP.HealthRegistry")
-
+/** The `SurefoldApp` health registry key is defined once in [GraphFacts.kt]. */
 private const val ACTOR_REF = "org.apache.pekko.actor.typed.ActorRef"
 private const val ACTOR_SYSTEM = "org.apache.pekko.actor.ActorSystem"
 private const val SUREFOLD_ACTOR_REF = "dev.surefold.actor.ActorRef"
@@ -412,3 +386,201 @@ private const val MIGRATED = "$APP.Migrated"
 private const val OPENFEATURE_CLIENT = "dev.openfeature.sdk.Client"
 private const val JOBS_WORKER = "dev.surefold.jobs.JobWorker"
 private const val JOBS_SETTINGS = "dev.surefold.jobs.JobSettings"
+
+private val MODULE_CLASS_ID = ClassId(FqName(APP), Name.identifier("Module"))
+private val SUREFOLD_APP_CLASS_ID = ClassId(FqName(APP), Name.identifier("SurefoldApp"))
+private val MODULE_PROP_NAME = Name.identifier("module")
+
+/**
+ * Extract per-file [FileGraphFacts] (top-level `Module` properties/functions and `SurefoldApp` roots) without reading
+ * across file boundaries (spec 0325).
+ */
+@OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
+internal fun extractFileFacts(file: FirFile): FileGraphFacts {
+    val path = filePath(file) ?: "unknown"
+    val sites = mutableMapOf<Int, KtSourceElement>()
+    val declarations = linkedMapOf<DeclKey, ModuleDecl>()
+    val roots = mutableListOf<AppRoot>()
+
+    for (declaration in file.declarations) {
+        collectFileFacts(declaration, file, path, sites, declarations, roots)
+    }
+
+    return FileGraphFacts(file = path, declarations = declarations, roots = roots)
+}
+
+@OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
+private fun collectFileFacts(
+    declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
+    file: FirFile,
+    path: String,
+    sites: MutableMap<Int, KtSourceElement>,
+    declarations: MutableMap<DeclKey, ModuleDecl>,
+    roots: MutableList<AppRoot>,
+) {
+    extractModuleDecl(declaration, file, path, sites)?.let { declarations[it.key] = it }
+    extractAppRoot(declaration, file, path, sites)?.let { roots += it }
+    if (declaration is org.jetbrains.kotlin.fir.declarations.FirRegularClass) {
+        for (nested in declaration.declarations) {
+            collectFileFacts(nested, file, path, sites, declarations, roots)
+        }
+    }
+}
+
+private fun extractModuleDecl(
+    declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
+    file: FirFile,
+    path: String,
+    sites: MutableMap<Int, KtSourceElement>,
+): ModuleDecl? =
+    when (declaration) {
+        is org.jetbrains.kotlin.fir.declarations.FirProperty ->
+            declaration.initializer
+                ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
+                ?.let { init ->
+                    val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
+                    val scope =
+                        if (declaration.status.visibility == org.jetbrains.kotlin.descriptors.Visibilities.Private) {
+                            path
+                        } else {
+                            null
+                        }
+                    val key = DeclKey(DeclKind.PROPERTY, declaration.symbol.callableId.toString(), scope)
+                    ModuleDecl(key, readExpr(init, file, sites), at)
+                }
+
+        is org.jetbrains.kotlin.fir.declarations.FirNamedFunction ->
+            declaration.body
+                ?.singleExpression()
+                ?.takeIf { declaration.returnTypeRef.coneType.classId == MODULE_CLASS_ID }
+                ?.let { body ->
+                    val at = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
+                    val scope =
+                        if (declaration.status.visibility == org.jetbrains.kotlin.descriptors.Visibilities.Private) {
+                            path
+                        } else {
+                            null
+                        }
+                    val key = DeclKey(DeclKind.FUNCTION, declaration.symbol.callableId.toString(), scope)
+                    ModuleDecl(key, readExpr(body, file, sites), at)
+                }
+
+        else -> null
+    }
+
+@OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
+private fun extractAppRoot(
+    declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
+    file: FirFile,
+    path: String,
+    sites: MutableMap<Int, KtSourceElement>,
+): AppRoot? {
+    if (declaration !is org.jetbrains.kotlin.fir.declarations.FirClass) return null
+    if (declaration.superTypeRefs.none { it.coneType.classId == SUREFOLD_APP_CLASS_ID }) return null
+    val rootSite = siteOfIn(declaration.source, file, sites) ?: FactSite(path)
+    val unreadSite = declarationNameSite(declaration, file) ?: rootSite
+    val init =
+        declaration.declarations
+            .filterIsInstance<org.jetbrains.kotlin.fir.declarations.FirProperty>()
+            .firstOrNull { it.name == MODULE_PROP_NAME }
+            ?.initializer
+    val expr =
+        if (init != null) {
+            readExpr(init, file, sites)
+        } else {
+            ModuleExpr.Unread("a shape it does not know", rootSite)
+        }
+    return AppRoot(declaration.symbol.classId.asFqNameString(), declaration.rootKey(), rootSite, unreadSite, expr)
+}
+
+private fun readExpr(
+    expression: FirExpression,
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement>,
+): ModuleExpr {
+    val fallback = siteOfIn(expression.source, file, sites) ?: FactSite(filePath(file) ?: "unknown")
+    return when (expression) {
+        is FirFunctionCall -> readCallExpr(expression, file, sites, fallback)
+
+        is FirPropertyAccessExpression -> {
+            val symbol = expression.symbol()
+            if (symbol == null) {
+                ModuleExpr.Unread("a reference that did not resolve", fallback)
+            } else {
+                val scope =
+                    if (symbol.rawStatus.visibility == org.jetbrains.kotlin.descriptors.Visibilities.Private) {
+                        filePath(file)
+                    } else {
+                        null
+                    }
+                ModuleExpr.Ref(symbol.callableId.toString(), fallback, DeclKind.PROPERTY, scope)
+            }
+        }
+
+        is FirWhenExpression -> {
+            val branches =
+                expression.branches.map { branch ->
+                    val result = branch.result.singleExpression()
+                    if (result == null) {
+                        ModuleExpr.Unread("a branch of several statements", fallback)
+                    } else {
+                        readExpr(result, file, sites)
+                    }
+                }
+            ModuleExpr.Choice(branches)
+        }
+
+        is FirTypeOperatorCall ->
+            expression.arguments.singleOrNull()?.let { readExpr(it, file, sites) }
+                ?: ModuleExpr.Unread("a cast of no one thing", fallback)
+
+        else -> ModuleExpr.Unread(expression::class.simpleName ?: "an expression", fallback)
+    }
+}
+
+private fun readCallExpr(
+    call: FirFunctionCall,
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement>,
+    fallback: FactSite,
+): ModuleExpr {
+    val symbol =
+        call.calleeReference.toResolvedCallableSymbol()
+            ?: return ModuleExpr.Unread("a call that did not resolve", fallback)
+    val called = symbol.callableId ?: return ModuleExpr.Unread("a call that did not resolve", fallback)
+    val arguments =
+        call.typeArguments.map { projection ->
+            (projection as? FirTypeProjectionWithVariance)?.typeRef?.coneType?.let(::keyOf)
+                ?: return ModuleExpr.Unread("a type argument of $called", fallback)
+        }
+
+    factory(called, arguments, call.source)?.let { graph ->
+        return ModuleExpr.Nodes(graph.toFragment { siteOfIn(it, file, sites) })
+    }
+
+    return readCombinatorExpr(call, called, arguments, file, sites, fallback)
+        ?: ModuleExpr.Unread("$called, which is not a surefold factory", fallback)
+}
+
+private fun readCombinatorExpr(
+    call: FirFunctionCall,
+    called: CallableId,
+    arguments: List<String>,
+    file: FirFile,
+    sites: MutableMap<Int, KtSourceElement>,
+    fallback: FactSite,
+): ModuleExpr? {
+    val left = { call.explicitReceiver?.let { readExpr(it, file, sites) } }
+    val right = {
+        call.arguments.singleOrNull()?.let { readExpr(it, file, sites) }
+            ?: ModuleExpr.Unread("a merge of no one thing", fallback)
+    }
+    return when (called) {
+        PLUS -> left()?.let { ModuleExpr.Plus(it, right()) }
+        OVERRIDING -> left()?.let { ModuleExpr.Overriding(it, right()) }
+        OVERRIDING_CONFIG -> left()?.let { ModuleExpr.OverridingConfig(it, fallback) }
+        BOUND_TO -> arguments.singleOrNull()?.let { key -> left()?.let { ModuleExpr.BoundTo(it, key) } }
+        PROBE -> left()
+        else -> null
+    }
+}

@@ -1,13 +1,16 @@
 package dev.surefold.app.compiler
 
+import org.jetbrains.kotlin.KtLightSourceElement
 import org.jetbrains.kotlin.KtSourceElement
 import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
+import org.jetbrains.kotlin.diagnostics.LightTreePositioningStrategies
 import org.jetbrains.kotlin.diagnostics.reportOn
 import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirClassChecker
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirClass
+import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
@@ -30,6 +33,7 @@ private val module = Name.identifier("module")
  */
 internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecker(MppCheckerKind.Common) {
 
+    @OptIn(SymbolInternals::class)
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(declaration: FirClass) {
         if (!declaration.isApplication()) return
@@ -44,86 +48,37 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
 
         val gave = Gave()
         val graph = declaration.graph(gave)
+        val sitesByOffset = mutableMapOf<Int, KtSourceElement>()
+        val file = context.containingFileSymbol?.fir
+        val rootSite = siteOfIn(declaration.source, file, sitesByOffset) ?: FactSite(filePath(file) ?: "unknown")
+        val unreadSite = declarationNameSite(declaration, file) ?: rootSite
+        val fragment = graph?.toFragment { siteOfIn(it, file, sitesByOffset) }
+        val findings = validateGraph(declaration.rootKey(), rootSite, fragment, gave.at, unreadSite)
 
-        if (graph == null) {
-            val why = gave.at ?: "a shape it does not know"
-            reporter.reportOn(declaration.source, SurefoldDiagnostics.SUREFOLD_APP_UNREAD, why, context)
+        findings.forEach { finding ->
+            val at = finding.at.startOffset?.let { sitesByOffset[it] } ?: declaration.source
+            reporter.reportOn(at, finding.kind.diagnostic(), finding.detail, context)
         }
 
-        val unreached = graph?.unreachedFrom(declaration).orEmpty()
-
-        declaration.faults(graph, unreached)
-
         if (verbose) {
+            val unreached = graph?.unreachedFrom(declaration).orEmpty()
             val read = declaration.read(graph, gave, unreached)
             reporter.reportOn(declaration.source, SurefoldDiagnostics.SUREFOLD_APP_FOUND, read, context)
         }
     }
 
-    /** Every fault the graph holds, each on the line a reader would edit to be rid of it. */
-    context(context: CheckerContext, reporter: DiagnosticReporter)
-    private fun FirClass.faults(graph: Graph?, unreached: List<String>) {
-        graph?.missing().orEmpty().forEach { need ->
-            // On the recipe that asked rather than on the application: the line to edit is the one
-            // the dependency was written on, which is the line `surefoldWiring` names too.
-            reporter.reportOn(need.at ?: source, SurefoldDiagnostics.SUREFOLD_APP_MISSING, need.said(), context)
+    private fun FindingKind.diagnostic() =
+        when (this) {
+            FindingKind.UNREAD -> SurefoldDiagnostics.SUREFOLD_APP_UNREAD
+            FindingKind.MISSING -> SurefoldDiagnostics.SUREFOLD_APP_MISSING
+            FindingKind.DUPLICATE -> SurefoldDiagnostics.SUREFOLD_APP_DUPLICATE
+            FindingKind.CYCLE -> SurefoldDiagnostics.SUREFOLD_APP_CYCLE
+            FindingKind.UNREACHABLE -> SurefoldDiagnostics.SUREFOLD_APP_UNREACHABLE
         }
 
-        graph?.shadows.orEmpty().forEach { shadow ->
-            // On the one that wins, which is `Diagnostics.kt`'s own choice: it is the line a reader
-            // edits to stop the other being shadowed.
-            reporter.reportOn(
-                shadow.wins ?: source,
-                SurefoldDiagnostics.SUREFOLD_APP_DUPLICATE,
-                twiceSaid(shadow),
-                context,
-            )
-        }
-
-        // Only where nothing is missing, as `validate` does it: a graph short of a key stalls for
-        // that reason, and a ring reported out of one is a ring the reader invented.
-        graph
-            ?.takeIf { it.missing().isEmpty() }
-            ?.cycle()
-            ?.let { ring ->
-                val at = graph.provides[ring.first()] ?: source
-                reporter.reportOn(at, SurefoldDiagnostics.SUREFOLD_APP_CYCLE, ringSaid(ring), context)
-            }
-
-        unreached.forEach { key ->
-            // On the recipe that built it, which is the line to delete, and the line surefoldWiring
-            // names for the same node.
-            val at = graph?.provides?.get(key) ?: source
-            reporter.reportOn(at, SurefoldDiagnostics.SUREFOLD_APP_UNREACHABLE, unreachedSaid(key), context)
-        }
-    }
-
-    /**
-     * What the root reaches nothing of, or nothing at all where the root is not a key this builds.
-     *
-     * A root the graph does not provide would leave every node unreached, which is the one wrong answer this must never
-     * give: `surefoldWiring` fails that build on the root itself.
-     */
+    /** What the root reaches nothing of, or nothing at all where the root is not a key this builds. */
     private fun Graph.unreachedFrom(declaration: FirClass): List<String> =
-        declaration.root()?.takeIf { it in provides }?.let { unreached(it) }.orEmpty()
-
-    /**
-     * The root, read off the type argument the subclass wrote.
-     *
-     * The same place `SurefoldApp.root` reads it from — a type argument on a subclass declaration is kept, where one at
-     * a use site is erased.
-     */
-    private fun FirClass.root(): String? =
-        superTypeRefs
-            .firstOrNull { it.coneType.classId == surefoldApp }
-            ?.coneType
-            ?.typeArguments
-            ?.firstOrNull()
-            ?.let { (it as? ConeKotlinTypeProjection)?.type }
-            ?.let(::keyOf)
-
-    /** The sentence `surefold-app` prints for the same fault, so a reader meets one wording not two. */
-    private fun Need.said(): String = "${labelOf(by)} needs ${labelOf(key)}, and nothing builds it"
+        declaration.rootKey()?.takeIf { it in provides }?.let { unreached(it) }.orEmpty()
 
     private fun FirClass.read(graph: Graph?, gave: Gave, unreached: List<String>): String =
         when (graph) {
@@ -139,33 +94,6 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
     private fun read(unreached: List<String>): String =
         if (unreached.isEmpty()) "" else ", and nothing reaches ${unreached.map(::labelOf)}"
 
-    /** `Diagnostics.kt`'s sentence, down to the `another` it falls back on when it has no site. */
-    context(context: CheckerContext)
-    private fun twiceSaid(shadow: Shadow): String =
-        "${labelOf(shadow.key)} is provided twice; this one wins over ${shortly(shadow.shadowed)}"
-
-    /**
-     * A site as `Wiring.kt:92`, which is what `surefold-app`'s own `shortly` renders.
-     *
-     * Every site a graph holds has been anchored into the file being checked, so the name is this file's and only the
-     * line has to be worked out. A compiler that will not say which line — the mapping is nullable — falls back to the
-     * word the runtime report uses for a site it lacks.
-     */
-    @OptIn(SymbolInternals::class)
-    context(context: CheckerContext)
-    private fun shortly(at: KtSourceElement?): String {
-        val file = context.containingFileSymbol?.fir ?: return "another"
-        val line = at?.startOffset?.let { file.sourceFileLinesMapping?.getLineByOffset(it) } ?: return "another"
-        val name = file.sourceFile?.name?.substringAfterLast('/') ?: return "another"
-        return "$name:${line + 1}"
-    }
-
-    /** `Diagnostics.kt`'s own sentence, arrow for arrow. */
-    private fun ringSaid(ring: List<String>): String = "cycle ${ring.joinToString(" -> ", transform = ::labelOf)}"
-
-    /** The sentence `surefold-app` prints for the same node, so a reader meets one wording not two. */
-    private fun unreachedSaid(key: String): String = "nothing reaches ${labelOf(key)}, and it is built on every start"
-
     private fun FirClass.isApplication(): Boolean = superTypeRefs.any { it.coneType.classId == surefoldApp }
 
     @OptIn(DirectDeclarationsAccess::class, SymbolInternals::class)
@@ -178,4 +106,71 @@ internal class ApplicationChecker(private val verbose: Boolean) : FirClassChecke
             ?.let { read(it, gave, Here.of(context.session, context.containingFileSymbol?.fir)) }
 
     private fun FirClass.name(): String = symbol.classId.asFqNameString()
+}
+
+/**
+ * The root, read off the type argument the subclass wrote.
+ *
+ * The same place `SurefoldApp.root` reads it from — a type argument on a subclass declaration is kept, where one at a
+ * use site is erased.
+ */
+internal fun FirClass.rootKey(): String? =
+    superTypeRefs
+        .firstOrNull { it.coneType.classId == surefoldApp }
+        ?.coneType
+        ?.typeArguments
+        ?.firstOrNull()
+        ?.let { (it as? ConeKotlinTypeProjection)?.type }
+        ?.let(::keyOf)
+
+/** The full file path reported by the compiler, falling back to file name when no path is attached. */
+internal fun filePath(file: FirFile?): String? = file?.sourceFile?.path ?: file?.sourceFile?.name
+
+/**
+ * Maps a [KtSourceElement] in [file] to a [FactSite] preserving full path, 1-based line and column, and raw
+ * [KtSourceElement.startOffset] for in-compiler diagnostic reporting.
+ */
+internal fun siteOfIn(
+    source: KtSourceElement?,
+    file: FirFile?,
+    sitesByOffset: MutableMap<Int, KtSourceElement>,
+): FactSite? {
+    if (source == null) return null
+    val offset = source.startOffset
+    sitesByOffset.putIfAbsent(offset, source)
+    val path = filePath(file) ?: return FactSite("unknown", startOffset = offset)
+    val lineAndColumn = file?.sourceFileLinesMapping?.getLineAndColumnByOffset(offset)
+    val line = lineAndColumn?.first?.plus(1)
+    val column = lineAndColumn?.second?.plus(1)
+    return FactSite(file = path, line = line, column = column, startOffset = offset)
+}
+
+/**
+ * Matches [SourceElementPositioningStrategies.DECLARATION_NAME] on a [FirClass] declaration using Kotlin's own
+ * [LightTreePositioningStrategies.DECLARATION_NAME] so `UNREAD` findings carry the exact same `file:line:column` as
+ * `kotlinc` without brittle source-text scanning.
+ */
+internal fun declarationNameSite(declaration: FirClass, file: FirFile?): FactSite? {
+    val source = declaration.source ?: return null
+    val path = filePath(file) ?: return null
+    val offset =
+        if (source is KtLightSourceElement) {
+            LightTreePositioningStrategies.DECLARATION_NAME.mark(
+                    source.lighterASTNode,
+                    source.startOffset,
+                    source.endOffset,
+                    source.treeStructure,
+                )
+                .firstOrNull()
+                ?.startOffset ?: source.startOffset
+        } else {
+            source.startOffset
+        }
+    val lineAndColumn = file?.sourceFileLinesMapping?.getLineAndColumnByOffset(offset)
+    return FactSite(
+        file = path,
+        line = lineAndColumn?.first?.plus(1),
+        column = lineAndColumn?.second?.plus(1),
+        startOffset = offset,
+    )
 }

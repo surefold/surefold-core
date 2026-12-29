@@ -29,26 +29,46 @@ object SurefoldDiagnostics : KtDiagnosticsContainer() {
      * takes the first for the second has been told the opposite of the truth.
      */
     val SUREFOLD_APP_UNREAD: KtDiagnosticFactory1<String> =
-        factory("SUREFOLD_APP_UNREAD", Severity.WARNING, SourceElementPositioningStrategies.DECLARATION_NAME)
+        factory(
+            "SUREFOLD_APP_UNREAD",
+            FindingKind.UNREAD.toCompilerSeverity(),
+            SourceElementPositioningStrategies.DECLARATION_NAME,
+        )
 
     /** A key nothing in the graph provides. */
     // Reported on the call that asked, which is not a declaration: `DECLARATION_NAME` casts its
     // source to one, and the editor drops every diagnostic whose strategy throws. The compiler is
     // more forgiving, so the cost of getting this wrong is silence in the only place it matters.
     val SUREFOLD_APP_MISSING: KtDiagnosticFactory1<String> =
-        factory("SUREFOLD_APP_MISSING", Severity.ERROR, SourceElementPositioningStrategies.DEFAULT)
+        factory(
+            "SUREFOLD_APP_MISSING",
+            FindingKind.MISSING.toCompilerSeverity(),
+            SourceElementPositioningStrategies.DEFAULT,
+        )
 
     /** A node the root does not reach. A warning, because `rootFindings` gives it `Severity.WARN`. */
     val SUREFOLD_APP_UNREACHABLE: KtDiagnosticFactory1<String> =
-        factory("SUREFOLD_APP_UNREACHABLE", Severity.WARNING, SourceElementPositioningStrategies.DEFAULT)
+        factory(
+            "SUREFOLD_APP_UNREACHABLE",
+            FindingKind.UNREACHABLE.toCompilerSeverity(),
+            SourceElementPositioningStrategies.DEFAULT,
+        )
 
     /** A key two recipes provide. A warning, as `Findings.kt` gives a `Duplicate` `Severity.WARN`. */
     val SUREFOLD_APP_DUPLICATE: KtDiagnosticFactory1<String> =
-        factory("SUREFOLD_APP_DUPLICATE", Severity.WARNING, SourceElementPositioningStrategies.DEFAULT)
+        factory(
+            "SUREFOLD_APP_DUPLICATE",
+            FindingKind.DUPLICATE.toCompilerSeverity(),
+            SourceElementPositioningStrategies.DEFAULT,
+        )
 
     /** A ring of recipes. An error, as `Findings.kt` gives a `Cycle` `Severity.FAIL`. */
     val SUREFOLD_APP_CYCLE: KtDiagnosticFactory1<String> =
-        factory("SUREFOLD_APP_CYCLE", Severity.ERROR, SourceElementPositioningStrategies.DEFAULT)
+        factory(
+            "SUREFOLD_APP_CYCLE",
+            FindingKind.CYCLE.toCompilerSeverity(),
+            SourceElementPositioningStrategies.DEFAULT,
+        )
 
     /** A test waiting a fixed time where `eventually` waits only as long as it takes. Test compilations only. */
     val SUREFOLD_SLEEP_IN_TEST: KtDiagnosticFactory1<String> =
@@ -122,20 +142,26 @@ private fun classNamed(name: String): KClass<*>? =
         null
     }
 
+private fun FindingKind.toCompilerSeverity(): Severity =
+    when (severity()) {
+        FindingSeverity.ERROR -> Severity.ERROR
+        FindingSeverity.WARNING -> Severity.WARNING
+    }
+
 private object Renderers : BaseDiagnosticRendererFactory() {
 
     // The name is the compiler's, on an abstract property this has to override.
     @Suppress("ktlint:standard:property-naming")
     override val MAP: KtDiagnosticFactoryToRendererMap by
         KtDiagnosticFactoryToRendererMap("Surefold") { map ->
-            map.put(SurefoldDiagnostics.SUREFOLD_APP_FOUND, "surefold-app: {0}", CommonRenderers.STRING)
-            map.put(SurefoldDiagnostics.SUREFOLD_APP_MISSING, "surefold-app: {0}", CommonRenderers.STRING)
-            map.put(SurefoldDiagnostics.SUREFOLD_APP_UNREACHABLE, "surefold-app: {0}", CommonRenderers.STRING)
-            map.put(SurefoldDiagnostics.SUREFOLD_APP_DUPLICATE, "surefold-app: {0}", CommonRenderers.STRING)
-            map.put(SurefoldDiagnostics.SUREFOLD_APP_CYCLE, "surefold-app: {0}", CommonRenderers.STRING)
+            map.put(SurefoldDiagnostics.SUREFOLD_APP_FOUND, "${SUREFOLD_APP_PREFIX}{0}", CommonRenderers.STRING)
+            map.put(SurefoldDiagnostics.SUREFOLD_APP_MISSING, "${SUREFOLD_APP_PREFIX}{0}", CommonRenderers.STRING)
+            map.put(SurefoldDiagnostics.SUREFOLD_APP_UNREACHABLE, "${SUREFOLD_APP_PREFIX}{0}", CommonRenderers.STRING)
+            map.put(SurefoldDiagnostics.SUREFOLD_APP_DUPLICATE, "${SUREFOLD_APP_PREFIX}{0}", CommonRenderers.STRING)
+            map.put(SurefoldDiagnostics.SUREFOLD_APP_CYCLE, "${SUREFOLD_APP_PREFIX}{0}", CommonRenderers.STRING)
             map.put(
                 SurefoldDiagnostics.SUREFOLD_APP_UNREAD,
-                "surefold-app: this graph was not read here, and is checked by surefoldWiring alone: {0}",
+                "${SUREFOLD_APP_UNREAD_PREFIX}{0}",
                 CommonRenderers.STRING,
             )
             map.put(
